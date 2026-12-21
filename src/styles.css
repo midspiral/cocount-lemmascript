@@ -192,9 +192,12 @@ body,
 .dual-range {
   position: relative;
   width: 100%;
-  height: 28px;
+  height: 30px;
   display: flex;
   align-items: center;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
 }
 
 .dual-range-track {
@@ -204,6 +207,7 @@ body,
   height: 4px;
   border-radius: 999px;
   background: var(--track-bg);
+  pointer-events: none;
 }
 
 .dual-range-fill {
@@ -214,46 +218,83 @@ body,
   background: var(--track-fill);
 }
 
-.dual-range input[type="range"] {
+.dual-thumb {
   position: absolute;
-  left: 0;
-  width: 100%;
-  margin: 0;
-  appearance: none;
-  -webkit-appearance: none;
-  background: transparent;
-  pointer-events: none;
-}
-
-.dual-range input[type="range"]::-webkit-slider-thumb {
-  appearance: none;
-  -webkit-appearance: none;
-  pointer-events: auto;
-  cursor: pointer;
-  width: 16px;
-  height: 16px;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 22px;
+  height: 22px;
+  padding: 0;
   border-radius: 50%;
   background: var(--thumb-bg);
   border: 2px solid var(--thumb-border);
+  color: var(--thumb-border);
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+  transition: transform 0.1s ease, background 0.1s ease, color 0.1s ease;
 }
 
-.dual-range input[type="range"]::-moz-range-thumb {
-  pointer-events: auto;
-  cursor: pointer;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: var(--thumb-bg);
-  border: 2px solid var(--thumb-border);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+.dual-thumb:hover,
+.dual-thumb.active {
+  background: var(--thumb-border);
+  color: #ffffff;
+  transform: translate(-50%, -50%) scale(1.1);
+}
+
+.dual-thumb.active {
+  cursor: grabbing;
+}
+
+.dual-thumb:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .history-endpoints {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
+  gap: 8px;
   font-size: 12.5px;
   color: var(--text-muted);
+}
+
+.endpoint-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.step-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--pill-text);
+  border-radius: 5px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.step-btn:hover:not(:disabled) {
+  background: var(--pill-hover);
+}
+
+.step-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 /* Bottom serif stats pill (faithful to counter.reflective.ink) */

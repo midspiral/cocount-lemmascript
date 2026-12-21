@@ -35,6 +35,127 @@ function formatDelta(n: number): { text: string; cls: string } {
   return { text: "0", cls: "delta-zero" }
 }
 
+interface DualRangeSliderProps {
+  max: number
+  from: number
+  to: number
+  onChangeFrom: (next: number) => void
+  onChangeTo: (next: number) => void
+}
+
+function DualRangeSlider({ max, from, to, onChangeFrom, onChangeTo }: DualRangeSliderProps) {
+  const trackRef = useRef<HTMLDivElement | null>(null)
+  const draggingRef = useRef<"a" | "b" | null>(null)
+  const [activeThumb, setActiveThumb] = useState<"a" | "b" | null>(null)
+
+  function indexFromClientX(clientX: number): number {
+    const el = trackRef.current
+    if (!el || max <= 0) return 0
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0) return 0
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
+    return Math.round(ratio * max)
+  }
+
+  function applyDrag(which: "a" | "b", clientX: number) {
+    const idx = indexFromClientX(clientX)
+    if (which === "a") {
+      onChangeFrom(Math.min(idx, to))
+    } else {
+      onChangeTo(Math.max(idx, from))
+    }
+  }
+
+  function startDrag(which: "a" | "b", e: React.PointerEvent) {
+    e.preventDefault()
+    e.stopPropagation()
+    draggingRef.current = which
+    setActiveThumb(which)
+    trackRef.current?.setPointerCapture(e.pointerId)
+    applyDrag(which, e.clientX)
+  }
+
+  function handleTrackPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (max <= 0) return
+    const idx = indexFromClientX(e.clientX)
+    const distA = Math.abs(idx - from)
+    const distB = Math.abs(idx - to)
+    // If both thumbs are stacked on the same spot, drag A left or B right
+    const which: "a" | "b" =
+      distA < distB ? "a" : distB < distA ? "b" : idx <= from ? "a" : "b"
+    startDrag(which, e)
+  }
+
+  function handlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    if (!draggingRef.current) return
+    applyDrag(draggingRef.current, e.clientX)
+  }
+
+  function handlePointerUp(e: React.PointerEvent<HTMLDivElement>) {
+    if (!draggingRef.current) return
+    draggingRef.current = null
+    setActiveThumb(null)
+    if (trackRef.current?.hasPointerCapture(e.pointerId)) {
+      trackRef.current.releasePointerCapture(e.pointerId)
+    }
+  }
+
+  const fromPct = max > 0 ? (from / max) * 100 : 0
+  const toPct = max > 0 ? (to / max) * 100 : 100
+
+  return (
+    <div
+      ref={trackRef}
+      className="dual-range"
+      onPointerDown={handleTrackPointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+    >
+      <div className="dual-range-track">
+        <div
+          className="dual-range-fill"
+          style={{ left: `${fromPct}%`, right: `${100 - toPct}%` }}
+        />
+      </div>
+      <button
+        type="button"
+        role="slider"
+        aria-label="Diff start point A"
+        aria-valuemin={0}
+        aria-valuemax={to}
+        aria-valuenow={from}
+        className={activeThumb === "a" ? "dual-thumb active" : "dual-thumb"}
+        style={{ left: `${fromPct}%`, zIndex: activeThumb === "a" ? 6 : from === to && from > 0 ? 5 : 3 }}
+        onPointerDown={(e) => startDrag("a", e)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowLeft") onChangeFrom(Math.max(0, from - 1))
+          if (e.key === "ArrowRight") onChangeFrom(Math.min(to, from + 1))
+        }}
+      >
+        A
+      </button>
+      <button
+        type="button"
+        role="slider"
+        aria-label="Diff end point B"
+        aria-valuemin={from}
+        aria-valuemax={max}
+        aria-valuenow={to}
+        className={activeThumb === "b" ? "dual-thumb active" : "dual-thumb"}
+        style={{ left: `${toPct}%`, zIndex: activeThumb === "b" ? 5 : 4 }}
+        onPointerDown={(e) => startDrag("b", e)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowLeft") onChangeTo(Math.max(from, to - 1))
+          if (e.key === "ArrowRight") onChangeTo(Math.min(max, to + 1))
+        }}
+      >
+        B
+      </button>
+    </div>
+  )
+}
+
 export default function App() {
   const [roomId, setRoomId] = useState<string>(() => resolveInitialRoomId())
   const [theme, setTheme] = useState<Theme>(() => {
@@ -215,9 +336,6 @@ export default function App() {
   const charDelta = cpFrom && cpTo ? formatDelta(cpTo.chars - cpFrom.chars) : null
   const overTarget = wordTarget !== null && words > wordTarget
 
-  const fillLeftPct = maxIdx > 0 ? (clampedFrom / maxIdx) * 100 : 0
-  const fillRightPct = maxIdx > 0 ? 100 - (clampedTo / maxIdx) * 100 : 0
-
   return (
     <div className="app-container">
       <div className="editor-shell">
@@ -292,45 +410,60 @@ export default function App() {
             </div>
           </div>
 
-          <div className="dual-range">
-            <div className="dual-range-track">
-              <div
-                className="dual-range-fill"
-                style={{ left: `${fillLeftPct}%`, right: `${fillRightPct}%` }}
-              />
-            </div>
-            <input
-              type="range"
-              aria-label="Diff start point A"
-              min={0}
-              max={maxIdx}
-              value={clampedFrom}
-              style={{ zIndex: clampedFrom >= maxIdx - 1 ? 4 : 3 }}
-              onChange={(e) => {
-                const next = Number(e.target.value)
-                setFromIdx(Math.min(next, clampedTo))
-              }}
-            />
-            <input
-              type="range"
-              aria-label="Diff end point B"
-              min={0}
-              max={maxIdx}
-              value={clampedTo}
-              style={{ zIndex: 3 }}
-              onChange={(e) => {
-                const next = Number(e.target.value)
-                setToIdx(Math.max(next, clampedFrom))
-              }}
-            />
-          </div>
+          <DualRangeSlider
+            max={maxIdx}
+            from={clampedFrom}
+            to={clampedTo}
+            onChangeFrom={(next) => setFromIdx(Math.min(next, clampedTo))}
+            onChangeTo={(next) => setToIdx(Math.max(next, clampedFrom))}
+          />
 
           <div className="history-endpoints">
-            <span>
-              <strong>A:</strong> {cpFrom.label} (op {cpFrom.opCount})
+            <span className="endpoint-group">
+              <button
+                type="button"
+                className="step-btn"
+                aria-label="Step A back"
+                disabled={clampedFrom <= 0}
+                onClick={() => setFromIdx(Math.max(0, clampedFrom - 1))}
+              >
+                ‹
+              </button>
+              <span>
+                <strong>A:</strong> {cpFrom.label} (op {cpFrom.opCount})
+              </span>
+              <button
+                type="button"
+                className="step-btn"
+                aria-label="Step A forward"
+                disabled={clampedFrom >= clampedTo}
+                onClick={() => setFromIdx(Math.min(clampedTo, clampedFrom + 1))}
+              >
+                ›
+              </button>
             </span>
-            <span>
-              <strong>B:</strong> {cpTo.label} (op {cpTo.opCount})
+            <span className="endpoint-group">
+              <button
+                type="button"
+                className="step-btn"
+                aria-label="Step B back"
+                disabled={clampedTo <= clampedFrom}
+                onClick={() => setToIdx(Math.max(clampedFrom, clampedTo - 1))}
+              >
+                ‹
+              </button>
+              <span>
+                <strong>B:</strong> {cpTo.label} (op {cpTo.opCount})
+              </span>
+              <button
+                type="button"
+                className="step-btn"
+                aria-label="Step B forward"
+                disabled={clampedTo >= maxIdx}
+                onClick={() => setToIdx(Math.min(maxIdx, clampedTo + 1))}
+              >
+                ›
+              </button>
             </span>
           </div>
         </div>
