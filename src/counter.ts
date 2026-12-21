@@ -3,6 +3,7 @@ import {
   canApplyOp,
   makeInitialTree,
   renderText,
+  type FugueNode,
   type FugueOp,
 } from "fugue-lemmascript"
 
@@ -157,7 +158,93 @@ function opReplica(op: FugueOp): number {
 }
 
 /**
- * Group a FugueDoc's causal op log into intuitive slider checkpoints
+ * Fast random-access timeline over a causal `FugueOp[]` log.
+ * Caches a `FugueNode[]` snapshot every `stride` ops in one linear pass so
+ * scrubbing to *any* op index `0..opCount` renders in < 1ms (60fps smooth).
+ */
+export class OpTimeline {
+  readonly ops: FugueOp[]
+  readonly opCount: number
+  readonly wordStops: number[]
+  private readonly stride: number
+  private readonly snapshots: FugueNode[][]
+  private readonly textCache = new Map<number, string>()
+
+  constructor(ops: FugueOp[], stride = 16) {
+    this.ops = ops
+    this.opCount = ops.length
+    this.stride = Math.max(1, stride)
+    this.snapshots = []
+
+    const stops: number[] = [0]
+    let nodes = makeInitialTree()
+    this.snapshots.push(nodes)
+
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i]
+      if (canApplyOp(nodes, op)) {
+        nodes = applyOp(nodes, op)
+      }
+      const k = i + 1
+      if (k % this.stride === 0) {
+        this.snapshots.push(nodes)
+      }
+
+      const nextOp = ops[i + 1]
+      const isLast = i === ops.length - 1
+      const switchedTag = nextOp !== undefined && nextOp.tag !== op.tag
+      const endedWord =
+        op.tag === "insert" &&
+        /\s/.test(op.value) &&
+        (nextOp === undefined || nextOp.tag !== "insert" || !/\s/.test(nextOp.value))
+      if (isLast || switchedTag || endedWord) {
+        if (stops[stops.length - 1] !== k) {
+          stops.push(k)
+        }
+      }
+    }
+    this.wordStops = stops
+  }
+
+  /** Reconstruct exact document text at causal op index `opIndex` (`0..opCount`). */
+  textAt(opIndex: number): string {
+    const k = Math.max(0, Math.min(opIndex, this.opCount))
+    const cached = this.textCache.get(k)
+    if (cached !== undefined) return cached
+
+    const snapIdx = Math.floor(k / this.stride)
+    let nodes = this.snapshots[snapIdx]
+    const start = snapIdx * this.stride
+    for (let i = start; i < k; i++) {
+      const op = this.ops[i]
+      if (canApplyOp(nodes, op)) {
+        nodes = applyOp(nodes, op)
+      }
+    }
+    const text = renderText(nodes)
+    this.textCache.set(k, text)
+    return text
+  }
+
+  /** Previous word/edit milestone strictly before `opIndex`. */
+  prevWordStop(opIndex: number): number {
+    for (let i = this.wordStops.length - 1; i >= 0; i--) {
+      if (this.wordStops[i] < opIndex) return this.wordStops[i]
+    }
+    return 0
+  }
+
+  /** Next word/edit milestone strictly after `opIndex`. */
+  nextWordStop(opIndex: number): number {
+    for (let i = 0; i < this.wordStops.length; i++) {
+      if (this.wordStops[i] > opIndex) return this.wordStops[i]
+    }
+    return this.opCount
+  }
+}
+
+/**
+ * Group a FugueDoc's causal op log into intuitive checkpoints
  * (word boundaries, insert/delete switches, collaborator switches, and chunked bursts)
  * in a single linear pass over the verified Fugue tree.
  */

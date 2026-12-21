@@ -222,8 +222,8 @@ body,
   position: absolute;
   top: 50%;
   transform: translate(-50%, -50%);
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border-radius: 50%;
   background: var(--thumb-bg);
@@ -238,14 +238,12 @@ body,
   justify-content: center;
   cursor: grab;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
-  transition: transform 0.1s ease, background 0.1s ease, color 0.1s ease;
 }
 
 .dual-thumb:hover,
 .dual-thumb.active {
   background: var(--thumb-border);
   color: #ffffff;
-  transform: translate(-50%, -50%) scale(1.1);
 }
 
 .dual-thumb.active {

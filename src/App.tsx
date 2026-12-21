@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { CursorAnchor, FugueDoc } from "fugue-lemmascript"
 import { generateRoomId, sanitizeRoomId } from "../shared/protocol"
 import {
-  buildHistoryCheckpoints,
+  OpTimeline,
   countChars,
   countWords,
   diffWords,
@@ -45,73 +45,83 @@ interface DualRangeSliderProps {
 
 function DualRangeSlider({ max, from, to, onChangeFrom, onChangeTo }: DualRangeSliderProps) {
   const trackRef = useRef<HTMLDivElement | null>(null)
-  const draggingRef = useRef<"a" | "b" | null>(null)
-  const [activeThumb, setActiveThumb] = useState<"a" | "b" | null>(null)
+  const [dragging, setDragging] = useState<{ which: "a" | "b"; ratio: number } | null>(null)
 
-  function indexFromClientX(clientX: number): number {
+  const latestRef = useRef({ max, from, to, onChangeFrom, onChangeTo })
+  latestRef.current = { max, from, to, onChangeFrom, onChangeTo }
+
+  function ratioFromClientX(clientX: number): number {
     const el = trackRef.current
-    if (!el || max <= 0) return 0
+    if (!el) return 0
     const rect = el.getBoundingClientRect()
     if (rect.width <= 0) return 0
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
-    return Math.round(ratio * max)
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
   }
 
-  function applyDrag(which: "a" | "b", clientX: number) {
-    const idx = indexFromClientX(clientX)
+  function updateFromPointer(which: "a" | "b", clientX: number) {
+    const { max: m, from: curFrom, to: curTo, onChangeFrom: setF, onChangeTo: setT } =
+      latestRef.current
+    if (m <= 0) return
+    const rawRatio = ratioFromClientX(clientX)
     if (which === "a") {
-      onChangeFrom(Math.min(idx, to))
+      const maxRatio = curTo / m
+      const clampedRatio = Math.min(rawRatio, maxRatio)
+      setDragging({ which: "a", ratio: clampedRatio })
+      const next = Math.min(Math.round(clampedRatio * m), curTo)
+      if (next !== curFrom) setF(next)
     } else {
-      onChangeTo(Math.max(idx, from))
+      const minRatio = curFrom / m
+      const clampedRatio = Math.max(rawRatio, minRatio)
+      setDragging({ which: "b", ratio: clampedRatio })
+      const next = Math.max(Math.round(clampedRatio * m), curFrom)
+      if (next !== curTo) setT(next)
     }
   }
+
+  useEffect(() => {
+    if (!dragging) return
+    const which = dragging.which
+    const onMove = (e: PointerEvent) => {
+      updateFromPointer(which, e.clientX)
+    }
+    const onUp = () => {
+      setDragging(null)
+    }
+    window.addEventListener("pointermove", onMove)
+    window.addEventListener("pointerup", onUp)
+    window.addEventListener("pointercancel", onUp)
+    return () => {
+      window.removeEventListener("pointermove", onMove)
+      window.removeEventListener("pointerup", onUp)
+      window.removeEventListener("pointercancel", onUp)
+    }
+  }, [dragging?.which])
 
   function startDrag(which: "a" | "b", e: React.PointerEvent) {
     e.preventDefault()
     e.stopPropagation()
-    draggingRef.current = which
-    setActiveThumb(which)
-    trackRef.current?.setPointerCapture(e.pointerId)
-    applyDrag(which, e.clientX)
+    updateFromPointer(which, e.clientX)
   }
 
   function handleTrackPointerDown(e: React.PointerEvent<HTMLDivElement>) {
     if (max <= 0) return
-    const idx = indexFromClientX(e.clientX)
-    const distA = Math.abs(idx - from)
-    const distB = Math.abs(idx - to)
-    // If both thumbs are stacked on the same spot, drag A left or B right
+    const ratio = ratioFromClientX(e.clientX)
+    const fromRatio = from / max
+    const toRatio = to / max
+    const distA = Math.abs(ratio - fromRatio)
+    const distB = Math.abs(ratio - toRatio)
     const which: "a" | "b" =
-      distA < distB ? "a" : distB < distA ? "b" : idx <= from ? "a" : "b"
+      distA < distB ? "a" : distB < distA ? "b" : ratio <= fromRatio ? "a" : "b"
     startDrag(which, e)
   }
 
-  function handlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
-    if (!draggingRef.current) return
-    applyDrag(draggingRef.current, e.clientX)
-  }
-
-  function handlePointerUp(e: React.PointerEvent<HTMLDivElement>) {
-    if (!draggingRef.current) return
-    draggingRef.current = null
-    setActiveThumb(null)
-    if (trackRef.current?.hasPointerCapture(e.pointerId)) {
-      trackRef.current.releasePointerCapture(e.pointerId)
-    }
-  }
-
-  const fromPct = max > 0 ? (from / max) * 100 : 0
-  const toPct = max > 0 ? (to / max) * 100 : 100
+  const fromPct =
+    dragging?.which === "a" ? dragging.ratio * 100 : max > 0 ? (from / max) * 100 : 0
+  const toPct =
+    dragging?.which === "b" ? dragging.ratio * 100 : max > 0 ? (to / max) * 100 : 100
 
   return (
-    <div
-      ref={trackRef}
-      className="dual-range"
-      onPointerDown={handleTrackPointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
-    >
+    <div ref={trackRef} className="dual-range" onPointerDown={handleTrackPointerDown}>
       <div className="dual-range-track">
         <div
           className="dual-range-fill"
@@ -125,8 +135,11 @@ function DualRangeSlider({ max, from, to, onChangeFrom, onChangeTo }: DualRangeS
         aria-valuemin={0}
         aria-valuemax={to}
         aria-valuenow={from}
-        className={activeThumb === "a" ? "dual-thumb active" : "dual-thumb"}
-        style={{ left: `${fromPct}%`, zIndex: activeThumb === "a" ? 6 : from === to && from > 0 ? 5 : 3 }}
+        className={dragging?.which === "a" ? "dual-thumb active" : "dual-thumb"}
+        style={{
+          left: `${fromPct}%`,
+          zIndex: dragging?.which === "a" ? 6 : from === to && from > 0 ? 5 : 3,
+        }}
         onPointerDown={(e) => startDrag("a", e)}
         onKeyDown={(e) => {
           if (e.key === "ArrowLeft") onChangeFrom(Math.max(0, from - 1))
@@ -142,8 +155,8 @@ function DualRangeSlider({ max, from, to, onChangeFrom, onChangeTo }: DualRangeS
         aria-valuemin={from}
         aria-valuemax={max}
         aria-valuenow={to}
-        className={activeThumb === "b" ? "dual-thumb active" : "dual-thumb"}
-        style={{ left: `${toPct}%`, zIndex: activeThumb === "b" ? 5 : 4 }}
+        className={dragging?.which === "b" ? "dual-thumb active" : "dual-thumb"}
+        style={{ left: `${toPct}%`, zIndex: dragging?.which === "b" ? 6 : 4 }}
         onPointerDown={(e) => startDrag("b", e)}
         onKeyDown={(e) => {
           if (e.key === "ArrowLeft") onChangeTo(Math.max(from, to - 1))
@@ -259,30 +272,33 @@ export default function App() {
     el.setSelectionRange(start, Math.max(start, end))
   }, [text])
 
-  // Build history checkpoints lazily only when History mode is open
-  const checkpoints = useMemo(() => {
-    if (!historyOpen) return []
-    return buildHistoryCheckpoints(opLog)
+  // Build fast random-access OpTimeline lazily only when Diff mode is open
+  const timeline = useMemo(() => {
+    if (!historyOpen) return null
+    return new OpTimeline(opLog)
   }, [historyOpen, opCount, roomId])
 
-  const maxIdx = Math.max(0, checkpoints.length - 1)
-  const clampedFrom = Math.max(0, Math.min(fromIdx, maxIdx))
-  const clampedTo = Math.max(clampedFrom, Math.min(toIdx, maxIdx))
+  const maxOp = timeline ? timeline.opCount : 0
+  const clampedFrom = Math.max(0, Math.min(fromIdx, maxOp))
+  const clampedTo = Math.max(clampedFrom, Math.min(toIdx, maxOp))
 
-  const cpFrom = checkpoints[clampedFrom]
-  const cpTo = checkpoints[clampedTo]
+  const textFrom = timeline ? timeline.textAt(clampedFrom) : ""
+  const textTo = timeline ? timeline.textAt(clampedTo) : ""
+  const wordsFrom = countWords(textFrom)
+  const wordsTo = countWords(textTo)
+  const charsFrom = countChars(textFrom)
+  const charsTo = countChars(textTo)
 
   const diffParts = useMemo(() => {
-    if (!historyOpen || !cpFrom || !cpTo) return []
-    return diffWords(cpFrom.text, cpTo.text)
-  }, [historyOpen, cpFrom, cpTo])
+    if (!historyOpen || !timeline) return []
+    return diffWords(textFrom, textTo)
+  }, [historyOpen, timeline, textFrom, textTo])
 
   function openHistory() {
     if (!client) return
-    const cps = buildHistoryCheckpoints(client.doc.getOpLog())
-    const last = Math.max(0, cps.length - 1)
+    const total = client.doc.getOpLog().length
     setFromIdx(0)
-    setToIdx(last)
+    setToIdx(total)
     setHistoryOpen(true)
   }
 
@@ -332,8 +348,8 @@ export default function App() {
     }
   }
 
-  const wordDelta = cpFrom && cpTo ? formatDelta(cpTo.words - cpFrom.words) : null
-  const charDelta = cpFrom && cpTo ? formatDelta(cpTo.chars - cpFrom.chars) : null
+  const wordDelta = timeline ? formatDelta(wordsTo - wordsFrom) : null
+  const charDelta = timeline ? formatDelta(charsTo - charsFrom) : null
   const overTarget = wordTarget !== null && words > wordTarget
 
   return (
@@ -374,26 +390,26 @@ export default function App() {
         )}
       </div>
 
-      {historyOpen && cpFrom && cpTo && wordDelta && charDelta && (
+      {historyOpen && timeline && wordDelta && charDelta && (
         <div className="history-bar">
           <div className="history-meta">
             <div className="history-deltas">
               <span>
-                <strong>Words:</strong> {cpFrom.words} → {cpTo.words}{" "}
+                <strong>Words:</strong> {wordsFrom} → {wordsTo}{" "}
                 <span className={wordDelta.cls}>({wordDelta.text})</span>
               </span>
               <span>
-                <strong>Characters:</strong> {cpFrom.chars} → {cpTo.chars}{" "}
+                <strong>Characters:</strong> {charsFrom} → {charsTo}{" "}
                 <span className={charDelta.cls}>({charDelta.text})</span>
               </span>
             </div>
             <div className="history-actions">
-              {cpFrom.text !== text && (
+              {textFrom !== text && (
                 <button
                   type="button"
                   className="pill-action"
                   onClick={() => {
-                    client?.applyText(cpFrom.text)
+                    client?.applyText(textFrom)
                     setHistoryOpen(false)
                   }}
                 >
@@ -411,7 +427,7 @@ export default function App() {
           </div>
 
           <DualRangeSlider
-            max={maxIdx}
+            max={maxOp}
             from={clampedFrom}
             to={clampedTo}
             onChangeFrom={(next) => setFromIdx(Math.min(next, clampedTo))}
@@ -423,21 +439,23 @@ export default function App() {
               <button
                 type="button"
                 className="step-btn"
-                aria-label="Step A back"
+                title="Previous word boundary"
+                aria-label="Step A back one word"
                 disabled={clampedFrom <= 0}
-                onClick={() => setFromIdx(Math.max(0, clampedFrom - 1))}
+                onClick={() => setFromIdx(timeline.prevWordStop(clampedFrom))}
               >
                 ‹
               </button>
               <span>
-                <strong>A:</strong> {cpFrom.label} (op {cpFrom.opCount})
+                <strong>A:</strong> {clampedFrom === 0 ? "Start" : `op ${clampedFrom}`}
               </span>
               <button
                 type="button"
                 className="step-btn"
-                aria-label="Step A forward"
+                title="Next word boundary"
+                aria-label="Step A forward one word"
                 disabled={clampedFrom >= clampedTo}
-                onClick={() => setFromIdx(Math.min(clampedTo, clampedFrom + 1))}
+                onClick={() => setFromIdx(Math.min(clampedTo, timeline.nextWordStop(clampedFrom)))}
               >
                 ›
               </button>
@@ -446,21 +464,23 @@ export default function App() {
               <button
                 type="button"
                 className="step-btn"
-                aria-label="Step B back"
+                title="Previous word boundary"
+                aria-label="Step B back one word"
                 disabled={clampedTo <= clampedFrom}
-                onClick={() => setToIdx(Math.max(clampedFrom, clampedTo - 1))}
+                onClick={() => setToIdx(Math.max(clampedFrom, timeline.prevWordStop(clampedTo)))}
               >
                 ‹
               </button>
               <span>
-                <strong>B:</strong> {cpTo.label} (op {cpTo.opCount})
+                <strong>B:</strong> {clampedTo === maxOp ? "Current" : `op ${clampedTo}`}
               </span>
               <button
                 type="button"
                 className="step-btn"
-                aria-label="Step B forward"
-                disabled={clampedTo >= maxIdx}
-                onClick={() => setToIdx(Math.min(maxIdx, clampedTo + 1))}
+                title="Next word boundary"
+                aria-label="Step B forward one word"
+                disabled={clampedTo >= maxOp}
+                onClick={() => setToIdx(timeline.nextWordStop(clampedTo))}
               >
                 ›
               </button>

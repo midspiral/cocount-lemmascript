@@ -2,6 +2,7 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { FugueDoc, applyTextDiff } from "fugue-lemmascript"
 import {
+  OpTimeline,
   buildHistoryCheckpoints,
   countChars,
   countWords,
@@ -79,6 +80,15 @@ test("buildHistoryCheckpoints and replayOpsAt reconstruct every revision from Fu
     assert.equal(cp.words, countWords(cp.text))
     assert.equal(cp.chars, countChars(cp.text))
   }
+
+  // OpTimeline provides exact continuous random access for EVERY single op 0..ops.length
+  const timeline = new OpTimeline(ops, 8)
+  assert.equal(timeline.opCount, ops.length)
+  for (let k = 0; k <= ops.length; k++) {
+    assert.equal(timeline.textAt(k), replayOpsAt(ops, k))
+  }
+  assert.ok(timeline.nextWordStop(0) > 0 && timeline.nextWordStop(0) < ops.length)
+  assert.equal(timeline.prevWordStop(timeline.nextWordStop(0)), 0)
 })
 
 test("RoomHub supports async Durable Object hibernation handoff, offline DVV reconnect, and Restore A", () => {
