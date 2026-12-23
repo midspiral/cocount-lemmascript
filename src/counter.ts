@@ -1,11 +1,19 @@
 import {
-  applyOp,
-  canApplyOp,
+  applyOpFast,
+  canApplyOpFast,
   makeInitialTree,
-  renderText,
+  renderFromOrderFast,
+  traverseTreeFast,
+  visibleOrderFast,
   type FugueNode,
   type FugueOp,
 } from "fugue-lemmascript"
+
+function renderTreeFast(nodes: FugueNode[]): string {
+  const order = traverseTreeFast(nodes)
+  const vis = visibleOrderFast(nodes, order)
+  return renderFromOrderFast(nodes, vis)
+}
 
 /** Whitespace-delimited word count (matching counter.reflective.ink). */
 export function countWords(text: string): number {
@@ -39,9 +47,12 @@ function pushCoalesced(out: WordDiffPart[], kind: WordDiffPart["kind"], text: st
   }
 }
 
+const MAX_MYERS_D = 2_000
+
 /**
- * Exact word-by-word LCS diff preserving whitespace and newlines.
- * Trims common prefix/suffix first so typical edits diff in O(changed^2) time.
+ * Minimal word-by-word Myers O((M + N) * D) diff preserving whitespace and newlines.
+ * Trims common prefix/suffix first; sparse edits on long documents (e.g., changing the
+ * first and last word of a 5,000-word draft) stay O(N) instead of O(N^2).
  */
 export function diffWords(before: string, after: string): WordDiffPart[] {
   if (before === after) {
@@ -77,50 +88,82 @@ export function diffWords(before: string, after: string): WordDiffPart[] {
     pushCoalesced(out, "add", midB.join(""))
   } else if (n === 0) {
     pushCoalesced(out, "del", midA.join(""))
-  } else if (m * n > 250_000) {
-    // Safety fallback for gigantic diffs: treat changed middle span as del + add
-    pushCoalesced(out, "del", midA.join(""))
-    pushCoalesced(out, "add", midB.join(""))
   } else {
-    // Standard LCS dynamic programming table on midA[0..m] x midB[0..n]
-    const stride = n + 1
-    const dp = new Int32Array((m + 1) * stride)
-    for (let i = m - 1; i >= 0; i--) {
-      const row = i * stride
-      const nextRow = (i + 1) * stride
-      for (let j = n - 1; j >= 0; j--) {
-        if (midA[i] === midB[j]) {
-          dp[row + j] = dp[nextRow + j + 1] + 1
+    const limitD = Math.min(m + n, MAX_MYERS_D)
+    const offset = limitD
+    const v = new Int32Array(2 * limitD + 1)
+    const trace: Int32Array[] = []
+    let foundD = -1
+
+    for (let d = 0; d <= limitD; d++) {
+      let reached = false
+      for (let k = -d; k <= d; k += 2) {
+        let x: number
+        if (d === 0) {
+          x = 0
+        } else if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+          x = v[offset + k + 1]
         } else {
-          const down = dp[nextRow + j]
-          const right = dp[row + j + 1]
-          dp[row + j] = down >= right ? down : right
+          x = v[offset + k - 1] + 1
         }
+        let y = x - k
+        while (x < m && y < n && midA[x] === midB[y]) {
+          x += 1
+          y += 1
+        }
+        v[offset + k] = x
+        if (x >= m && y >= n) {
+          reached = true
+          break
+        }
+      }
+      trace.push(v.slice(offset - d, offset + d + 1))
+      if (reached) {
+        foundD = d
+        break
       }
     }
 
-    let i = 0
-    let j = 0
-    while (i < m && j < n) {
-      if (midA[i] === midB[j]) {
-        pushCoalesced(out, "equal", midA[i])
-        i += 1
-        j += 1
-      } else if (dp[(i + 1) * stride + j] >= dp[i * stride + j + 1]) {
-        pushCoalesced(out, "del", midA[i])
-        i += 1
-      } else {
-        pushCoalesced(out, "add", midB[j])
-        j += 1
+    if (foundD < 0) {
+      // Fallback only when more than MAX_MYERS_D tokens genuinely differ
+      pushCoalesced(out, "del", midA.join(""))
+      pushCoalesced(out, "add", midB.join(""))
+    } else {
+      const reversed: WordDiffPart[] = []
+      let x = m
+      let y = n
+      for (let d = foundD; d >= 1; d--) {
+        const prev = trace[d - 1]
+        const prevOffset = d - 1
+        const k = x - y
+        const prevK =
+          k === -d || (k !== d && prev[prevOffset + k - 1] < prev[prevOffset + k + 1])
+            ? k + 1
+            : k - 1
+        const prevX = prev[prevOffset + prevK]
+        const prevY = prevX - prevK
+
+        while (x > prevX && y > prevY) {
+          reversed.push({ kind: "equal", text: midA[x - 1] })
+          x -= 1
+          y -= 1
+        }
+        if (x > prevX) {
+          reversed.push({ kind: "del", text: midA[prevX] })
+        } else {
+          reversed.push({ kind: "add", text: midB[prevY] })
+        }
+        x = prevX
+        y = prevY
       }
-    }
-    while (i < m) {
-      pushCoalesced(out, "del", midA[i])
-      i += 1
-    }
-    while (j < n) {
-      pushCoalesced(out, "add", midB[j])
-      j += 1
+      while (x > 0 && y > 0) {
+        reversed.push({ kind: "equal", text: midA[x - 1] })
+        x -= 1
+        y -= 1
+      }
+      for (let i = reversed.length - 1; i >= 0; i--) {
+        pushCoalesced(out, reversed[i].kind, reversed[i].text)
+      }
     }
   }
 
@@ -140,17 +183,17 @@ export interface HistoryCheckpoint {
   label: string
 }
 
-/** Replay the first `opCount` causally ordered Fugue ops through the verified core. */
+/** Replay the first `opCount` causally ordered Fugue ops through the verified iterative core. */
 export function replayOpsAt(ops: FugueOp[], opCount: number): string {
   const limit = Math.max(0, Math.min(opCount, ops.length))
   let nodes = makeInitialTree()
   for (let i = 0; i < limit; i++) {
     const op = ops[i]
-    if (canApplyOp(nodes, op)) {
-      nodes = applyOp(nodes, op)
+    if (canApplyOpFast(nodes, op)) {
+      nodes = applyOpFast(nodes, op)
     }
   }
-  return renderText(nodes)
+  return renderTreeFast(nodes)
 }
 
 function opReplica(op: FugueOp): number {
@@ -158,9 +201,9 @@ function opReplica(op: FugueOp): number {
 }
 
 /**
- * Fast random-access timeline over a causal `FugueOp[]` log.
- * Caches a `FugueNode[]` snapshot every `stride` ops in one linear pass so
- * scrubbing to *any* op index `0..opCount` renders in < 1ms (60fps smooth).
+ * Fast, stack-safe random-access timeline over a causal `FugueOp[]` log.
+ * Uses the Dafny-verified iterative Fugue core and caches `FugueNode[]` snapshots
+ * so scrubbing to *any* op index `0..opCount` renders smoothly without stack overflows.
  */
 export class OpTimeline {
   readonly ops: FugueOp[]
@@ -170,10 +213,10 @@ export class OpTimeline {
   private readonly snapshots: FugueNode[][]
   private readonly textCache = new Map<number, string>()
 
-  constructor(ops: FugueOp[], stride = 16) {
+  constructor(ops: FugueOp[], stride?: number) {
     this.ops = ops
     this.opCount = ops.length
-    this.stride = Math.max(1, stride)
+    this.stride = Math.max(1, stride ?? Math.max(16, Math.ceil(ops.length / 64)))
     this.snapshots = []
 
     const stops: number[] = [0]
@@ -182,8 +225,8 @@ export class OpTimeline {
 
     for (let i = 0; i < ops.length; i++) {
       const op = ops[i]
-      if (canApplyOp(nodes, op)) {
-        nodes = applyOp(nodes, op)
+      if (canApplyOpFast(nodes, op)) {
+        nodes = applyOpFast(nodes, op)
       }
       const k = i + 1
       if (k % this.stride === 0) {
@@ -217,11 +260,11 @@ export class OpTimeline {
     const start = snapIdx * this.stride
     for (let i = start; i < k; i++) {
       const op = this.ops[i]
-      if (canApplyOp(nodes, op)) {
-        nodes = applyOp(nodes, op)
+      if (canApplyOpFast(nodes, op)) {
+        nodes = applyOpFast(nodes, op)
       }
     }
-    const text = renderText(nodes)
+    const text = renderTreeFast(nodes)
     this.textCache.set(k, text)
     return text
   }
@@ -246,7 +289,7 @@ export class OpTimeline {
 /**
  * Group a FugueDoc's causal op log into intuitive checkpoints
  * (word boundaries, insert/delete switches, collaborator switches, and chunked bursts)
- * in a single linear pass over the verified Fugue tree.
+ * in a single linear pass over the verified iterative Fugue core.
  */
 export function buildHistoryCheckpoints(ops: FugueOp[]): HistoryCheckpoint[] {
   const checkpoints: HistoryCheckpoint[] = [
@@ -268,8 +311,8 @@ export function buildHistoryCheckpoints(ops: FugueOp[]): HistoryCheckpoint[] {
 
   for (let i = 0; i < ops.length; i++) {
     const op = ops[i]
-    if (canApplyOp(nodes, op)) {
-      nodes = applyOp(nodes, op)
+    if (canApplyOpFast(nodes, op)) {
+      nodes = applyOpFast(nodes, op)
     }
 
     const opCount = i + 1
@@ -290,7 +333,7 @@ export function buildHistoryCheckpoints(ops: FugueOp[]): HistoryCheckpoint[] {
     const burstLimit = sinceLast >= 16
 
     if (isLast || switchedTag || switchedReplica || endedWord || burstLimit) {
-      const text = renderText(nodes)
+      const text = renderTreeFast(nodes)
       if (isLast || text !== lastText) {
         checkpoints.push({
           index: checkpoints.length,

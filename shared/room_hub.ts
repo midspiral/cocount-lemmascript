@@ -1,5 +1,5 @@
 import { FugueDoc, type FugueOp } from "fugue-lemmascript"
-import type { ClientMessage, ServerMessage } from "./protocol.js"
+import { parseClientMessage, type ClientMessage, type ServerMessage } from "./protocol.js"
 
 export interface HubAction {
   /** Message to send back only to the sender socket. */
@@ -31,7 +31,10 @@ export class RoomHub {
     return this.doc.save()
   }
 
-  handleMessage(msg: ClientMessage, peerCount: number): HubAction {
+  handleMessage(rawMsg: ClientMessage | unknown, peerCount: number): HubAction {
+    const msg = parseClientMessage(rawMsg)
+    if (!msg) return { dirty: false }
+
     if (msg.type === "hello") {
       const missingForClient = this.doc.exportDelta(msg.state)
       return {

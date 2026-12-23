@@ -1,6 +1,7 @@
 import {
   FugueDoc,
   applyTextDiff,
+  type CursorAnchor,
   type FugueOp,
 } from "fugue-lemmascript"
 import type { ClientMessage, ServerMessage, TabMessage } from "../shared/protocol.js"
@@ -10,10 +11,52 @@ export type ConnectionStatus = "connecting" | "online" | "offline"
 export interface RoomClientCallbacks {
   /** Fired right BEFORE remote ops are integrated (ideal for capturing CursorAnchors). */
   onBeforeRemoteApply?: (doc: FugueDoc) => void
-  /** Fired right AFTER remote ops are integrated (ideal for restoring CursorAnchors). */
-  onAfterRemoteApply?: (doc: FugueDoc) => void
+  /**
+   * Fired right AFTER remote ops are processed.
+   * `textChanged` is true only when visible document text actually changed; when false
+   * (e.g., duplicate ops arriving over both BroadcastChannel and WebSocket), callers must
+   * discard any captured cursor anchor so it does not hijack the next local keystroke.
+   */
+  onAfterRemoteApply?: (doc: FugueDoc, textChanged: boolean) => void
   /** Fired on any text, peer count, or connection status change. */
   onChange: () => void
+}
+
+/**
+ * Compute a tombstone-safe `CursorAnchor` for the caret after a local `undo()` or `redo()`.
+ * - For re-inserted ops (undo of delete / redo of insert): places caret right after the restored run.
+ * - For deleted ops (undo of insert / redo of delete): places caret at the deletion point.
+ */
+export function anchorAfterLocalOps(doc: FugueDoc, ops: FugueOp[]): CursorAnchor | null {
+  if (ops.length === 0) return null
+  let bestAnchor: CursorAnchor | null = null
+  let bestOffset = -1
+  let isInsertBatch = false
+
+  for (const op of ops) {
+    if (op.tag === "insert") {
+      isInsertBatch = true
+      const anchor: CursorAnchor = { id: op.id, bias: "right" }
+      const offset = doc.resolveAnchor(anchor)
+      if (bestAnchor === null || offset > bestOffset) {
+        bestAnchor = anchor
+        bestOffset = offset
+      }
+    }
+  }
+  if (isInsertBatch && bestAnchor) return bestAnchor
+
+  for (const op of ops) {
+    if (op.tag === "delete") {
+      const anchor: CursorAnchor = { id: op.target, bias: "left" }
+      const offset = doc.resolveAnchor(anchor)
+      if (bestAnchor === null || offset < bestOffset) {
+        bestAnchor = anchor
+        bestOffset = offset
+      }
+    }
+  }
+  return bestAnchor
 }
 
 function randomClientReplicaId(): number {
@@ -44,6 +87,7 @@ export class RoomClient {
   private localTabPeers = new Set<number>()
   private wsPeers = 0
   private unsubDoc: () => void
+  private handlePageHide: (() => void) | null = null
 
   constructor(roomId: string, callbacks: RoomClientCallbacks) {
     this.roomId = roomId
@@ -79,15 +123,31 @@ export class RoomClient {
   }
 
   private updatePeerCount(): void {
-    this.peers = Math.max(1, this.wsPeers, 1 + this.localTabPeers.size)
+    if (this.status === "online" && this.wsPeers > 0) {
+      this.peers = this.wsPeers
+    } else {
+      this.peers = 1 + this.localTabPeers.size
+    }
   }
 
   private applyRemoteWithHooks(ops: FugueOp[]): void {
     if (ops.length === 0) return
+    const prevText = this.doc.toString()
     this.callbacks.onBeforeRemoteApply?.(this.doc)
     const { applied } = this.doc.applyRemoteOps(ops)
-    if (applied > 0) {
-      this.callbacks.onAfterRemoteApply?.(this.doc)
+    const textChanged = applied > 0 && this.doc.toString() !== prevText
+    this.callbacks.onAfterRemoteApply?.(this.doc, textChanged)
+  }
+
+  private sendTabBye(): void {
+    if (!this.bc) return
+    try {
+      this.bc.postMessage({
+        type: "bye",
+        from: this.doc.replicaId,
+      } satisfies TabMessage)
+    } catch {
+      // Channel already closed
     }
   }
 
@@ -98,7 +158,15 @@ export class RoomClient {
 
     bc.onmessage = (ev: MessageEvent<TabMessage>) => {
       const msg = ev.data
-      if (msg.from === this.doc.replicaId) return
+      if (!msg || typeof msg !== "object" || msg.from === this.doc.replicaId) return
+
+      if (msg.type === "bye") {
+        this.localTabPeers.delete(msg.from)
+        this.updatePeerCount()
+        this.callbacks.onChange()
+        return
+      }
+
       this.localTabPeers.add(msg.from)
       this.updatePeerCount()
 
@@ -116,6 +184,13 @@ export class RoomClient {
         this.applyRemoteWithHooks(msg.ops)
       }
       this.callbacks.onChange()
+    }
+
+    if (typeof window !== "undefined") {
+      this.handlePageHide = () => {
+        this.sendTabBye()
+      }
+      window.addEventListener("pagehide", this.handlePageHide)
     }
 
     bc.postMessage({
@@ -201,9 +276,9 @@ export class RoomClient {
     ws.onclose = () => {
       if (this.ws === ws) this.ws = null
       this.wsPeers = 0
-      this.updatePeerCount()
       if (!this.closed) {
         this.status = "offline"
+        this.updatePeerCount()
         this.callbacks.onChange()
         this.scheduleReconnect()
       }
@@ -262,6 +337,11 @@ export class RoomClient {
   destroy(): void {
     this.closed = true
     this.unsubDoc()
+    if (this.handlePageHide && typeof window !== "undefined") {
+      window.removeEventListener("pagehide", this.handlePageHide)
+      this.handlePageHide = null
+    }
+    this.sendTabBye()
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null

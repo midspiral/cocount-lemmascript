@@ -7,7 +7,7 @@ import {
   countWords,
   diffWords,
 } from "./counter"
-import { RoomClient } from "./sync"
+import { RoomClient, anchorAfterLocalOps } from "./sync"
 
 type Theme = "light" | "dark"
 
@@ -230,12 +230,15 @@ export default function App() {
           return
         }
         pendingSelectionRef.current = {
-          start: doc.createAnchor(el.selectionStart, "right"),
-          end: doc.createAnchor(el.selectionEnd, "right"),
+          start: doc.createAnchor(doc.utf16ToOffset(el.selectionStart), "right"),
+          end: doc.createAnchor(doc.utf16ToOffset(el.selectionEnd), "right"),
         }
       },
-      onAfterRemoteApply: () => {
-        // Restored synchronously inside useLayoutEffect once React updates the textarea value
+      onAfterRemoteApply: (_doc: FugueDoc, textChanged: boolean) => {
+        if (!textChanged) {
+          pendingSelectionRef.current = null
+        }
+        // When textChanged is true, restored synchronously inside useLayoutEffect
       },
       onChange: () => {
         setVersion((v) => v + 1)
@@ -260,15 +263,15 @@ export default function App() {
   const opLog = client ? client.doc.getOpLog() : []
   const opCount = opLog.length
 
-  // Restore anchored cursor/selection cleanly after remote CRDT edits render
+  // Restore anchored cursor/selection cleanly after remote CRDT edits or local undo/redo render
   useLayoutEffect(() => {
     const pending = pendingSelectionRef.current
     const el = textareaRef.current
     const activeClient = clientRef.current
     if (!pending || !el || !activeClient || document.activeElement !== el) return
     pendingSelectionRef.current = null
-    const start = activeClient.doc.resolveAnchor(pending.start)
-    const end = activeClient.doc.resolveAnchor(pending.end)
+    const start = activeClient.doc.offsetToUtf16(activeClient.doc.resolveAnchor(pending.start))
+    const end = activeClient.doc.offsetToUtf16(activeClient.doc.resolveAnchor(pending.end))
     el.setSelectionRange(start, Math.max(start, end))
   }, [text])
 
@@ -341,10 +344,20 @@ export default function App() {
     const key = e.key.toLowerCase()
     if (key === "z" && !e.shiftKey) {
       e.preventDefault()
-      client.undo()
+      const prevText = client.doc.toString()
+      const ops = client.undo()
+      if (ops.length > 0 && client.doc.toString() !== prevText) {
+        const anchor = anchorAfterLocalOps(client.doc, ops)
+        pendingSelectionRef.current = anchor ? { start: anchor, end: anchor } : null
+      }
     } else if ((key === "z" && e.shiftKey) || key === "y") {
       e.preventDefault()
-      client.redo()
+      const prevText = client.doc.toString()
+      const ops = client.redo()
+      if (ops.length > 0 && client.doc.toString() !== prevText) {
+        const anchor = anchorAfterLocalOps(client.doc, ops)
+        pendingSelectionRef.current = anchor ? { start: anchor, end: anchor } : null
+      }
     }
   }
 
@@ -384,6 +397,7 @@ export default function App() {
             aria-label="Collaborative text area"
             onKeyDown={handleKeyDown}
             onChange={(e) => {
+              pendingSelectionRef.current = null
               clientRef.current?.applyText(e.target.value)
             }}
           />

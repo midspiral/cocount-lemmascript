@@ -10,7 +10,8 @@ import {
   replayOpsAt,
 } from "../src/counter"
 import { RoomHub } from "../shared/room_hub"
-import { sanitizeRoomId } from "../shared/protocol"
+import { generateRoomId, parseClientMessage, sanitizeRoomId } from "../shared/protocol"
+import { RoomClient, anchorAfterLocalOps } from "../src/sync"
 
 test("countWords and countChars match counter.reflective.ink semantics", () => {
   assert.equal(countWords(""), 0)
@@ -187,4 +188,296 @@ test("sanitizeRoomId normalizes arbitrary room slugs cleanly", () => {
   assert.equal(sanitizeRoomId("#My Abstract!!"), "my-abstract")
   assert.equal(sanitizeRoomId("///"), "default")
   assert.equal(sanitizeRoomId("grant_2026-v1"), "grant_2026-v1")
+})
+
+test("generateRoomId produces 128-bit unguessable slugs invariant under sanitizeRoomId", () => {
+  const seen = new Set<string>()
+  for (let i = 0; i < 100; i++) {
+    const id = generateRoomId()
+    assert.match(id, /^[0-9a-f]{32}$/)
+    assert.equal(sanitizeRoomId(id), id)
+    seen.add(id)
+  }
+  assert.equal(seen.size, 100)
+})
+
+test("paste performance & 4,000-char stack safety across FugueDoc, reload, and OpTimeline", () => {
+  const doc = new FugueDoc(201)
+  const payload = "word ".repeat(400) // 2,000 chars
+  const t0 = performance.now()
+  applyTextDiff(doc, payload)
+  const pasteMs = performance.now() - t0
+  assert.equal(doc.toString(), payload)
+  assert.ok(pasteMs < 1000, `2,000-char paste took too long: ${pasteMs.toFixed(1)}ms`)
+
+  // Sequentially type up to 4,000 chars without stack overflow on render, reload, or Diff timeline
+  const longDoc = new FugueDoc(202)
+  for (let i = 0; i < 4000; i++) {
+    longDoc.insert(i, String.fromCharCode(97 + (i % 26)))
+  }
+  const rendered = longDoc.toString()
+  assert.equal(rendered.length, 4000)
+
+  const reloaded = FugueDoc.load(longDoc.save(), 203)
+  assert.equal(reloaded.toString(), rendered)
+
+  const timeline = new OpTimeline(reloaded.getOpLog())
+  assert.equal(timeline.textAt(0), "")
+  assert.equal(timeline.textAt(2000), rendered.slice(0, 2000))
+  assert.equal(timeline.textAt(4000), rendered)
+  assert.equal(replayOpsAt(reloaded.getOpLog(), 4000), rendered)
+})
+
+test("undo after delete restores exact text and anchorAfterLocalOps keeps caret at edit site", () => {
+  // Regression: type a, b, backspace, then undo 3x => "ab", "a", ""
+  const doc = new FugueDoc(301)
+  applyTextDiff(doc, "a")
+  applyTextDiff(doc, "ab")
+  applyTextDiff(doc, "a")
+  doc.undo()
+  assert.equal(doc.toString(), "ab")
+  doc.undo()
+  assert.equal(doc.toString(), "a")
+  doc.undo()
+  assert.equal(doc.toString(), "")
+
+  // Regression: local undo/redo keeps caret at edit position instead of jumping to end
+  const editor = new FugueDoc(302)
+  applyTextDiff(editor, "hello world")
+  applyTextDiff(editor, "hello! world")
+  const undoOps = editor.undo()
+  assert.equal(editor.toString(), "hello world")
+  const undoAnchor = anchorAfterLocalOps(editor, undoOps)
+  assert.ok(undoAnchor)
+  assert.equal(editor.offsetToUtf16(editor.resolveAnchor(undoAnchor)), 5)
+
+  const redoOps = editor.redo()
+  assert.equal(editor.toString(), "hello! world")
+  const redoAnchor = anchorAfterLocalOps(editor, redoOps)
+  assert.ok(redoAnchor)
+  assert.equal(editor.offsetToUtf16(editor.resolveAnchor(redoAnchor)), 6)
+
+  // Emoji caret mapping uses UTF-16 offsets (2 code units for one astral emoji)
+  const emojiDoc = new FugueDoc(303)
+  applyTextDiff(emojiDoc, "abc")
+  applyTextDiff(emojiDoc, "😀abc")
+  const eUndoOps = emojiDoc.undo()
+  assert.equal(emojiDoc.toString(), "abc")
+  const eUndoAnchor = anchorAfterLocalOps(emojiDoc, eUndoOps)
+  assert.ok(eUndoAnchor)
+  assert.equal(emojiDoc.offsetToUtf16(emojiDoc.resolveAnchor(eUndoAnchor)), 0)
+
+  const eRedoOps = emojiDoc.redo()
+  assert.equal(emojiDoc.toString(), "😀abc")
+  const eRedoAnchor = anchorAfterLocalOps(emojiDoc, eRedoOps)
+  assert.ok(eRedoAnchor)
+  assert.equal(emojiDoc.offsetToUtf16(emojiDoc.resolveAnchor(eRedoAnchor)), 2)
+})
+
+test("diffWords handles sparse edits on 300+ word documents without marking the middle replaced", () => {
+  const middle = Array.from({ length: 298 }, (_, i) => `word${i}`).join(" ")
+  const before = `alpha ${middle} omega`
+  const after = `ALPHA ${middle} OMEGA`
+
+  const parts = diffWords(before, after)
+  const reconstructedBefore = parts
+    .filter((p) => p.kind !== "add")
+    .map((p) => p.text)
+    .join("")
+  const reconstructedAfter = parts
+    .filter((p) => p.kind !== "del")
+    .map((p) => p.text)
+    .join("")
+  assert.equal(reconstructedBefore, before)
+  assert.equal(reconstructedAfter, after)
+
+  const equalChars = parts
+    .filter((p) => p.kind === "equal")
+    .reduce((sum, p) => sum + p.text.length, 0)
+  assert.ok(
+    equalChars >= middle.length,
+    `expected untouched 298-word middle to stay equal (got ${equalChars} equal chars vs ${middle.length})`,
+  )
+})
+
+test("RoomHub validates client input, rejects malformed ops like object values, and accepts emoji", () => {
+  const hub = new RoomHub()
+
+  // Malformed: object value that would previously render as [object Object]
+  const badObj = hub.handleMessage(
+    {
+      type: "ops",
+      replicaId: 500,
+      ops: [
+        {
+          tag: "insert",
+          id: { replica: 500, counter: 1 },
+          parent: { replica: 0, counter: 0 },
+          side: "right",
+          value: { evil: true },
+        },
+      ],
+    },
+    1,
+  )
+  assert.equal(badObj.dirty, false)
+  assert.equal(hub.getDoc().toString(), "")
+
+  // Malformed: multi-char string, empty string, left-of-root, invalid replicaId, invalid sync state
+  assert.equal(
+    parseClientMessage({
+      type: "ops",
+      replicaId: 500,
+      ops: [
+        {
+          tag: "insert",
+          id: { replica: 500, counter: 1 },
+          parent: { replica: 0, counter: 0 },
+          side: "right",
+          value: "ab",
+        },
+      ],
+    }),
+    null,
+  )
+  assert.equal(
+    parseClientMessage({
+      type: "ops",
+      replicaId: 500,
+      ops: [
+        {
+          tag: "insert",
+          id: { replica: 500, counter: 1 },
+          parent: { replica: 0, counter: 0 },
+          side: "left",
+          value: "a",
+        },
+      ],
+    }),
+    null,
+  )
+  assert.equal(
+    parseClientMessage({
+      type: "hello",
+      replicaId: 500,
+      state: { vv: { bad: 1 }, deleted: [] },
+    }),
+    null,
+  )
+
+  // Valid 2-UTF-16-unit emoji op passes validation cleanly
+  const alice = new FugueDoc(501)
+  const emojiOps = applyTextDiff(alice, "hi 😀")
+  const res = hub.handleMessage({ type: "ops", replicaId: alice.replicaId, ops: emojiOps }, 1)
+  assert.equal(res.dirty, true)
+  assert.equal(hub.getDoc().toString(), "hi 😀")
+})
+
+test("concurrent emoji replacements leave valid UTF-16 without lone surrogates", () => {
+  const alice = new FugueDoc(601)
+  const bob = new FugueDoc(602)
+  const initOps = applyTextDiff(alice, "😀")
+  bob.applyRemoteOps(initOps)
+
+  const aOps = applyTextDiff(alice, "🎉")
+  const bOps = applyTextDiff(bob, "🚀")
+  alice.applyRemoteOps(bOps)
+  bob.applyRemoteOps(aOps)
+
+  assert.equal(alice.toString(), bob.toString())
+  const text = alice.toString()
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1)
+      assert.ok(next >= 0xdc00 && next <= 0xdfff, "unpaired high surrogate")
+      i += 1
+    } else {
+      assert.ok(code < 0xdc00 || code > 0xdfff, "unpaired low surrogate")
+    }
+  }
+})
+
+test("RoomClient clears cursor anchor on duplicate ops and drops departed BroadcastChannel peers", () => {
+  const channels = new Map<string, Set<MockBroadcastChannel>>()
+  class MockBroadcastChannel {
+    name: string
+    onmessage: ((ev: MessageEvent) => void) | null = null
+    private closed = false
+    constructor(name: string) {
+      this.name = name
+      let set = channels.get(name)
+      if (!set) {
+        set = new Set()
+        channels.set(name, set)
+      }
+      set.add(this)
+    }
+    postMessage(data: unknown) {
+      if (this.closed) return
+      for (const peer of channels.get(this.name) ?? []) {
+        if (peer !== this && !peer.closed && peer.onmessage) {
+          peer.onmessage({ data } as MessageEvent)
+        }
+      }
+    }
+    close() {
+      this.closed = true
+      channels.get(this.name)?.delete(this)
+    }
+  }
+
+  const origBC = globalThis.BroadcastChannel
+  const origWS = globalThis.WebSocket
+  ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = MockBroadcastChannel
+  ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = undefined
+
+  try {
+    const anchorEvents: Array<{ kind: "before" | "after"; changed?: boolean }> = []
+    let pendingAnchorArmed = false
+
+    const tab1 = new RoomClient("dup-test-room", {
+      onBeforeRemoteApply: () => {
+        pendingAnchorArmed = true
+        anchorEvents.push({ kind: "before" })
+      },
+      onAfterRemoteApply: (_doc, textChanged) => {
+        if (!textChanged) pendingAnchorArmed = false
+        anchorEvents.push({ kind: "after", changed: textChanged })
+      },
+      onChange: () => {},
+    })
+    const tab2 = new RoomClient("dup-test-room", { onChange: () => {} })
+
+    assert.equal(tab1.peers, 2)
+    assert.equal(tab2.peers, 2)
+
+    // Tab 2 types "hello " -> delivered over BroadcastChannel to Tab 1
+    const ops = tab2.applyText("hello ")
+    assert.equal(tab1.doc.toString(), "hello ")
+    assert.equal(anchorEvents[anchorEvents.length - 1]?.changed, true)
+    // Simulate React useLayoutEffect consuming the anchor after text change
+    pendingAnchorArmed = false
+
+    // Simulate the same ops arriving a second time (e.g., over WebSocket)
+    ;(tab1 as unknown as { applyRemoteWithHooks: (o: typeof ops) => void }).applyRemoteWithHooks(ops)
+    assert.equal(anchorEvents[anchorEvents.length - 1]?.changed, false)
+    assert.equal(pendingAnchorArmed, false, "duplicate ops must clear pending anchor immediately")
+
+    // Simulate Tab 2 reloading 3 times: peer count must stay 2, then drop to 1 on close
+    tab2.destroy()
+    assert.equal(tab1.peers, 1)
+
+    for (let i = 0; i < 3; i++) {
+      const reloaded = new RoomClient("dup-test-room", { onChange: () => {} })
+      assert.equal(tab1.peers, 2)
+      reloaded.destroy()
+      assert.equal(tab1.peers, 1)
+    }
+
+    tab1.destroy()
+  } finally {
+    ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = origBC
+    ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = origWS
+  }
 })

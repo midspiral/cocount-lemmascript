@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers"
-import { sanitizeRoomId, type ClientMessage, type ServerMessage } from "../shared/protocol.js"
+import { parseClientMessage, sanitizeRoomId, type ServerMessage } from "../shared/protocol.js"
 import { RoomHub } from "../shared/room_hub.js"
 
 export interface Env {
@@ -26,10 +26,16 @@ export class CocountRoom extends DurableObject<Env> {
     return this.loading
   }
 
+  private activeSockets(exclude?: WebSocket): WebSocket[] {
+    return this.ctx.getWebSockets().filter((ws) => {
+      if (ws === exclude) return false
+      return ws.readyState !== WebSocket.CLOSING && ws.readyState !== WebSocket.CLOSED
+    })
+  }
+
   private broadcast(msg: ServerMessage, exclude?: WebSocket): void {
     const payload = JSON.stringify(msg)
-    for (const ws of this.ctx.getWebSockets()) {
-      if (ws === exclude) continue
+    for (const ws of this.activeSockets(exclude)) {
       try {
         ws.send(payload)
       } catch {
@@ -38,9 +44,16 @@ export class CocountRoom extends DurableObject<Env> {
     }
   }
 
-  private broadcastPeerCount(): void {
-    const peers = this.ctx.getWebSockets().length
-    this.broadcast({ type: "peers", peers })
+  private broadcastPeerCount(exclude?: WebSocket): void {
+    const sockets = this.activeSockets(exclude)
+    const payload = JSON.stringify({ type: "peers", peers: sockets.length } satisfies ServerMessage)
+    for (const ws of sockets) {
+      try {
+        ws.send(payload)
+      } catch {
+        // Closed socket will be cleaned up by webSocketClose / webSocketError
+      }
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -61,15 +74,17 @@ export class CocountRoom extends DurableObject<Env> {
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== "string") return
-    let parsed: ClientMessage
+    let raw: unknown
     try {
-      parsed = JSON.parse(message) as ClientMessage
+      raw = JSON.parse(message)
     } catch {
       return
     }
+    const parsed = parseClientMessage(raw)
+    if (!parsed) return
 
     const hub = await this.ensureHub()
-    const peers = this.ctx.getWebSockets().length
+    const peers = this.activeSockets().length
     const action = hub.handleMessage(parsed, peers)
 
     if (action.dirty) {
@@ -93,7 +108,7 @@ export class CocountRoom extends DurableObject<Env> {
     } catch {
       // Already closed
     }
-    this.broadcastPeerCount()
+    this.broadcastPeerCount(ws)
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
@@ -102,7 +117,7 @@ export class CocountRoom extends DurableObject<Env> {
     } catch {
       // Already closed
     }
-    this.broadcastPeerCount()
+    this.broadcastPeerCount(ws)
   }
 }
 
