@@ -8,7 +8,7 @@ import {
   countWords,
   diffWords,
 } from "./counter"
-import { RoomClient, anchorAfterLocalOps } from "./sync"
+import { RoomClient } from "./sync"
 
 type Theme = "light" | "dark"
 
@@ -194,6 +194,8 @@ export default function App() {
   const [toIdx, setToIdx] = useState(0)
 
   const [, setVersion] = useState(0)
+  const [composingText, setComposingText] = useState<string | null>(null)
+  const isComposingRef = useRef(false)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const pendingSelectionRef = useRef<{ start: CursorAnchor; end: CursorAnchor } | null>(null)
   const clientRef = useRef<RoomClient | null>(null)
@@ -249,6 +251,8 @@ export default function App() {
       },
     })
     clientRef.current = client
+    isComposingRef.current = false
+    setComposingText(null)
     setHistoryOpen(false)
     setVersion((v) => v + 1)
 
@@ -262,8 +266,9 @@ export default function App() {
 
   const client = clientRef.current
   const text = client ? client.doc.toString() : ""
-  const words = countWords(text)
-  const chars = countChars(text)
+  const displayText = composingText ?? text
+  const words = countWords(displayText)
+  const chars = countChars(displayText)
   const opLog = client ? client.doc.getOpLog() : []
   const opCount = opLog.length
 
@@ -349,18 +354,16 @@ export default function App() {
     if (key === "z" && !e.shiftKey) {
       e.preventDefault()
       const prevText = client.doc.toString()
-      const ops = client.undo()
+      const { ops, caretAnchor } = client.undo()
       if (ops.length > 0 && client.doc.toString() !== prevText) {
-        const anchor = anchorAfterLocalOps(client.doc, ops)
-        pendingSelectionRef.current = anchor ? { start: anchor, end: anchor } : null
+        pendingSelectionRef.current = caretAnchor ? { start: caretAnchor, end: caretAnchor } : null
       }
     } else if ((key === "z" && e.shiftKey) || key === "y") {
       e.preventDefault()
       const prevText = client.doc.toString()
-      const ops = client.redo()
+      const { ops, caretAnchor } = client.redo()
       if (ops.length > 0 && client.doc.toString() !== prevText) {
-        const anchor = anchorAfterLocalOps(client.doc, ops)
-        pendingSelectionRef.current = anchor ? { start: anchor, end: anchor } : null
+        pendingSelectionRef.current = caretAnchor ? { start: caretAnchor, end: caretAnchor } : null
       }
     }
   }
@@ -368,13 +371,23 @@ export default function App() {
   const wordDelta = timeline ? formatDelta(wordsTo - wordsFrom) : null
   const charDelta = timeline ? formatDelta(charsTo - charsFrom) : null
   const overTarget = wordTarget !== null && words > wordTarget
+  const recoveryText = client?.rejectedRecoveryText ?? ""
   const noticeMessage = client?.error ?? client?.storageWarning ?? null
 
   return (
     <div className="app-container">
-      {noticeMessage && (
+      {(noticeMessage || recoveryText.length > 0) && (
         <div className="notice-banner" role="alert">
-          <span>{noticeMessage}</span>
+          <span>{noticeMessage ?? "Unsaved rejected text preserved for recovery."}</span>
+          {recoveryText.length > 0 && (
+            <button
+              type="button"
+              className="pill-action"
+              onClick={() => navigator.clipboard?.writeText(recoveryText)}
+            >
+              Copy unsaved text
+            </button>
+          )}
           <button
             type="button"
             className="pill-action"
@@ -410,11 +423,27 @@ export default function App() {
             ref={textareaRef}
             className="textarea"
             rows={8}
-            value={text}
+            value={displayText}
             aria-label="Collaborative text area"
             onKeyDown={handleKeyDown}
+            onCompositionStart={(e) => {
+              isComposingRef.current = true
+              setComposingText(e.currentTarget.value)
+              clientRef.current?.setComposing(true)
+            }}
+            onCompositionEnd={(e) => {
+              isComposingRef.current = false
+              const finalValue = e.currentTarget.value
+              setComposingText(null)
+              clientRef.current?.applyText(finalValue)
+              clientRef.current?.setComposing(false)
+            }}
             onChange={(e) => {
               pendingSelectionRef.current = null
+              if (isComposingRef.current) {
+                setComposingText(e.target.value)
+                return
+              }
               clientRef.current?.applyText(e.target.value)
             }}
           />

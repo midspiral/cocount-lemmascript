@@ -1,6 +1,13 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { FugueDoc, applyTextDiff } from "fugue-lemmascript"
+import {
+  FugueDoc,
+  SyncClient,
+  SyncRoom,
+  applyTextDiff,
+  parseClientMessage,
+  type FugueOp,
+} from "fugue-lemmascript"
 import {
   OpTimeline,
   buildHistoryCheckpoints,
@@ -9,9 +16,13 @@ import {
   diffWords,
   replayOpsAt,
 } from "../src/counter"
-import { RoomHub } from "../shared/room_hub"
-import { generateRoomId, parseClientMessage, sanitizeRoomId } from "../shared/protocol"
-import { RoomClient, anchorAfterLocalOps } from "../src/sync"
+import {
+  COCOUNT_ROOM_OPTIONS,
+  generateRoomId,
+  parseCocountServerMessage,
+  sanitizeRoomId,
+} from "../shared/protocol"
+import { RoomClient } from "../src/sync"
 
 test("countWords and countChars match counter.reflective.ink semantics", () => {
   assert.equal(countWords(""), 0)
@@ -75,14 +86,12 @@ test("buildHistoryCheckpoints and replayOpsAt reconstruct every revision from Fu
   assert.equal(cps[cps.length - 1].words, 2)
   assert.ok(cps.length >= 4, `expected multiple slider checkpoints, got ${cps.length}`)
 
-  // Every checkpoint text matches direct replay of its op prefix
   for (const cp of cps) {
     assert.equal(replayOpsAt(ops, cp.opCount), cp.text)
     assert.equal(cp.words, countWords(cp.text))
     assert.equal(cp.chars, countChars(cp.text))
   }
 
-  // OpTimeline provides exact continuous random access for EVERY single op 0..ops.length
   const timeline = new OpTimeline(ops, 8)
   assert.equal(timeline.opCount, ops.length)
   for (let k = 0; k <= ops.length; k++) {
@@ -92,96 +101,105 @@ test("buildHistoryCheckpoints and replayOpsAt reconstruct every revision from Fu
   assert.equal(timeline.prevWordStop(timeline.nextWordStop(0)), 0)
 })
 
-test("RoomHub supports async Durable Object hibernation handoff, offline DVV reconnect, and Restore A", () => {
-  const alice = new FugueDoc(100_001)
-  const bob = new FugueDoc(100_002)
+test("SyncRoom supports DO hibernation/restart via batch rows, offline DVV reconnect, save-failure 1011 recovery, and Restore A", async () => {
+  const persistedBatchRows: string[] = []
+  let failNextSave = false
 
-  // 1. Alice writes in a fresh room and pushes ops to the Durable Object
-  let hub = new RoomHub()
-  const aOps1 = applyTextDiff(alice, "Draft abstract for review.")
-  const aRes1 = hub.handleMessage({ type: "ops", replicaId: alice.replicaId, ops: aOps1 }, 1)
-  assert.equal(aRes1.dirty, true)
-  assert.equal(hub.getDoc().toString(), "Draft abstract for review.")
-
-  // 2. Simulate Durable Object hibernation/eviction: reload from persisted snapshot
-  const persisted = hub.save()
-  hub = new RoomHub(persisted)
-
-  // 3. Alice closes her laptop; Bob joins later and receives full doc via DVV hello->sync
-  const bHello = hub.handleMessage(
-    { type: "hello", replicaId: bob.replicaId, state: bob.getSyncState() },
-    1,
-  )
-  assert.equal(bHello.reply?.type, "sync")
-  if (bHello.reply?.type === "sync") {
-    bob.applyRemoteOps(bHello.reply.ops)
-  }
-  assert.equal(bob.toString(), "Draft abstract for review.")
-  assert.equal(FugueDoc.treesEqual(alice, bob), true)
-
-  // 4. Offline concurrent edits: Alice prepends while Bob appends; Alice anchors cursor at end
-  const aliceEndAnchor = alice.createAnchor(alice.length, "right")
-  const bobStartAnchor = bob.createAnchor(0, "right")
-  applyTextDiff(alice, "Final draft abstract for review.")
-  applyTextDiff(bob, "Draft abstract for review. (250w)")
-
-  // 5. Both reconnect to the hub with DVV hello -> sync -> delta handshake
-  for (const peer of [alice, bob]) {
-    const h = hub.handleMessage(
-      { type: "hello", replicaId: peer.replicaId, state: peer.getSyncState() },
-      2,
+  const makeRoom = () =>
+    SyncRoom.fromOpBatches(
+      persistedBatchRows.map((raw) => JSON.parse(raw) as FugueOp[]),
+      { roomId: "abstract-room", ...COCOUNT_ROOM_OPTIONS },
     )
-    assert.equal(h.reply?.type, "sync")
-    if (h.reply?.type === "sync") {
-      peer.applyRemoteOps(h.reply.ops)
-      const toServer = peer.exportDelta(h.reply.state)
-      if (toServer.length > 0) {
-        const pushed = hub.handleMessage(
-          { type: "delta", replicaId: peer.replicaId, ops: toServer },
-          2,
-        )
-        assert.equal(pushed.dirty, true)
-        if (pushed.broadcast?.type === "ops") {
-          const other = peer === alice ? bob : alice
-          other.applyRemoteOps(pushed.broadcast.ops)
-        }
+
+  const alice = new SyncClient({ roomId: "abstract-room" })
+  const bob = new SyncClient({ roomId: "abstract-room" })
+
+  // 1. Alice writes in a fresh room and persists as a single batch row (1 write per message!)
+  let room = makeRoom()
+  room.connect("a1")
+  const ha1 = room.handleHello("a1", alice.createHelloMessage())
+  assert.equal(ha1.ok, true)
+  if (ha1.ok) alice.onWelcome(ha1.welcome)
+
+  const aEdit1 = alice.applyLocalText("Draft abstract for review.")
+  const aRes1 = await room.handleOpsAsync("a1", aEdit1.opsToSend, async (batch) => {
+    persistedBatchRows.push(JSON.stringify(batch))
+  })
+  assert.equal(aRes1.ok, true)
+  if (aRes1.ok) alice.onAck(aRes1.ack.keys)
+  assert.equal(persistedBatchRows.length, 1, "entire message must persist as ONE batch row")
+  assert.equal(room.getText(), "Draft abstract for review.")
+
+  // 2. Simulate Durable Object hibernation/eviction: reload strictly from persisted batch rows
+  room = makeRoom()
+  room.connect("b1")
+  const hb1 = room.handleHello("b1", bob.createHelloMessage())
+  assert.equal(hb1.ok, true)
+  if (hb1.ok) {
+    assert.notEqual(parseCocountServerMessage(hb1.welcome), null)
+    bob.onWelcome(hb1.welcome)
+  }
+  assert.equal(bob.getText(), "Draft abstract for review.")
+  assert.equal(FugueDoc.treesEqual(alice.getDoc(), bob.getDoc()), true)
+
+  // 3. Simulated storage write failure -> handleOpsAsync returns shouldCloseSocket: true
+  //    without mutating room state; reconnecting resends both the failed edit AND later edits!
+  room.connect("a2")
+  const ha2 = room.handleHello("a2", alice.createHelloMessage())
+  if (ha2.ok) alice.onWelcome(ha2.welcome)
+
+  failNextSave = true
+  const failedEdit = alice.applyLocalText("Draft abstract for review. (v1)")
+  const failedRes = await room.handleOpsAsync("a2", failedEdit.opsToSend, async (batch) => {
+    if (failNextSave) {
+      failNextSave = false
+      throw new Error("SQLITE_FULL")
+    }
+    persistedBatchRows.push(JSON.stringify(batch))
+  })
+  assert.equal(failedRes.ok, false)
+  if (!failedRes.ok) assert.equal(failedRes.shouldCloseSocket, true)
+  assert.equal(room.getText(), "Draft abstract for review.")
+
+  // Worker closes 1011 -> Alice disconnects, types more offline, reconnects, and syncs ALL edits
+  room.disconnect("a2")
+  alice.onDisconnect()
+  alice.applyLocalText("Draft abstract for review. (v1) + more")
+
+  room.connect("a3")
+  const ha3 = room.handleHello("a3", alice.createHelloMessage())
+  assert.equal(ha3.ok, true)
+  if (ha3.ok) {
+    const wa3 = alice.onWelcome(ha3.welcome)
+    for (const chunk of wa3.chunks) {
+      const ok = await room.handleOpsAsync("a3", chunk, async (batch) => {
+        persistedBatchRows.push(JSON.stringify(batch))
+      })
+      assert.equal(ok.ok, true)
+      if (ok.ok) {
+        alice.onAck(ok.ack.keys)
+        if (ok.broadcast) bob.onRemoteOps(ok.broadcast.ops)
       }
     }
   }
+  assert.equal(room.getText(), "Draft abstract for review. (v1) + more")
+  assert.equal(bob.getText(), "Draft abstract for review. (v1) + more")
+  assert.equal(FugueDoc.treesEqual(alice.getDoc(), bob.getDoc()), true)
 
-  // Re-sync Alice with hub delta after Bob's push
-  const finalSync = hub.handleMessage(
-    { type: "hello", replicaId: alice.replicaId, state: alice.getSyncState() },
-    2,
-  )
-  if (finalSync.reply?.type === "sync") {
-    alice.applyRemoteOps(finalSync.reply.ops)
+  // 4. Restore an earlier checkpoint cleanly via applyLocalText
+  const cps = buildHistoryCheckpoints(alice.getDoc().getOpLog())
+  const restore = alice.applyLocalText(cps[0].text)
+  const rRestore = await room.handleOpsAsync("a3", restore.opsToSend, async (batch) => {
+    persistedBatchRows.push(JSON.stringify(batch))
+  })
+  assert.equal(rRestore.ok, true)
+  if (rRestore.ok) {
+    alice.onAck(rRestore.ack.keys)
+    if (rRestore.broadcast) bob.onRemoteOps(rRestore.broadcast.ops)
   }
-
-  assert.equal(alice.toString(), bob.toString())
-  assert.equal(hub.getDoc().toString(), alice.toString())
-  assert.equal(FugueDoc.treesEqual(alice, bob), true)
-  assert.equal(FugueDoc.treesEqual(hub.getDoc(), alice), true)
-
-  // Anchors remain valid in bounds after remote edits
-  const resolvedAliceEnd = alice.resolveAnchor(aliceEndAnchor)
-  const resolvedBobStart = bob.resolveAnchor(bobStartAnchor)
-  assert.ok(resolvedAliceEnd >= 0 && resolvedAliceEnd <= alice.length)
-  assert.ok(resolvedBobStart >= 0 && resolvedBobStart <= bob.length)
-
-  // 6. Restore an earlier checkpoint cleanly via applyTextDiff
-  const cps = buildHistoryCheckpoints(alice.getOpLog())
-  const restoreOps = applyTextDiff(alice, cps[0].text)
-  const restoreAct = hub.handleMessage(
-    { type: "ops", replicaId: alice.replicaId, ops: restoreOps },
-    2,
-  )
-  if (restoreAct.broadcast?.type === "ops") {
-    bob.applyRemoteOps(restoreAct.broadcast.ops)
-  }
-  assert.equal(alice.toString(), "")
-  assert.equal(bob.toString(), "")
-  assert.equal(FugueDoc.treesEqual(alice, bob), true)
+  assert.equal(alice.getText(), "")
+  assert.equal(bob.getText(), "")
+  assert.equal(FugueDoc.treesEqual(alice.getDoc(), bob.getDoc()), true)
 })
 
 test("sanitizeRoomId normalizes arbitrary room slugs cleanly", () => {
@@ -210,7 +228,6 @@ test("paste performance & 4,000-char stack safety across FugueDoc, reload, and O
   assert.equal(doc.toString(), payload)
   assert.ok(pasteMs < 1000, `2,000-char paste took too long: ${pasteMs.toFixed(1)}ms`)
 
-  // Sequentially type up to 4,000 chars without stack overflow on render, reload, or Diff timeline
   const longDoc = new FugueDoc(202)
   for (let i = 0; i < 4000; i++) {
     longDoc.insert(i, String.fromCharCode(97 + (i % 26)))
@@ -228,50 +245,43 @@ test("paste performance & 4,000-char stack safety across FugueDoc, reload, and O
   assert.equal(replayOpsAt(reloaded.getOpLog(), 4000), rendered)
 })
 
-test("undo after delete restores exact text and anchorAfterLocalOps keeps caret at edit site", () => {
-  // Regression: type a, b, backspace, then undo 3x => "ab", "a", ""
-  const doc = new FugueDoc(301)
-  applyTextDiff(doc, "a")
-  applyTextDiff(doc, "ab")
-  applyTextDiff(doc, "a")
-  doc.undo()
-  assert.equal(doc.toString(), "ab")
-  doc.undo()
-  assert.equal(doc.toString(), "a")
-  doc.undo()
-  assert.equal(doc.toString(), "")
+test("undo after delete restores exact text and SyncClient.undo/redo returns exact caretAnchor", () => {
+  const client = new SyncClient({ roomId: "undo-caret-room" })
+  client.applyLocalText("a")
+  client.applyLocalText("ab")
+  client.applyLocalText("a")
+  client.undo()
+  assert.equal(client.getText(), "ab")
+  client.undo()
+  assert.equal(client.getText(), "a")
+  client.undo()
+  assert.equal(client.getText(), "")
 
-  // Regression: local undo/redo keeps caret at edit position instead of jumping to end
-  const editor = new FugueDoc(302)
-  applyTextDiff(editor, "hello world")
-  applyTextDiff(editor, "hello! world")
-  const undoOps = editor.undo()
-  assert.equal(editor.toString(), "hello world")
-  const undoAnchor = anchorAfterLocalOps(editor, undoOps)
-  assert.ok(undoAnchor)
-  assert.equal(editor.offsetToUtf16(editor.resolveAnchor(undoAnchor)), 5)
+  const editor = new SyncClient({ roomId: "undo-caret-2" })
+  editor.applyLocalText("hello world")
+  editor.applyLocalText("hello! world")
+  const undoRes = editor.undo()
+  assert.equal(editor.getText(), "hello world")
+  assert.ok(undoRes.caretAnchor)
+  assert.equal(editor.getDoc().offsetToUtf16(editor.resolveAnchor(undoRes.caretAnchor)), 5)
 
-  const redoOps = editor.redo()
-  assert.equal(editor.toString(), "hello! world")
-  const redoAnchor = anchorAfterLocalOps(editor, redoOps)
-  assert.ok(redoAnchor)
-  assert.equal(editor.offsetToUtf16(editor.resolveAnchor(redoAnchor)), 6)
+  const redoRes = editor.redo()
+  assert.equal(editor.getText(), "hello! world")
+  assert.ok(redoRes.caretAnchor)
+  assert.equal(editor.getDoc().offsetToUtf16(editor.resolveAnchor(redoRes.caretAnchor)), 6)
 
-  // Emoji caret mapping uses UTF-16 offsets (2 code units for one astral emoji)
-  const emojiDoc = new FugueDoc(303)
-  applyTextDiff(emojiDoc, "abc")
-  applyTextDiff(emojiDoc, "😀abc")
-  const eUndoOps = emojiDoc.undo()
-  assert.equal(emojiDoc.toString(), "abc")
-  const eUndoAnchor = anchorAfterLocalOps(emojiDoc, eUndoOps)
-  assert.ok(eUndoAnchor)
-  assert.equal(emojiDoc.offsetToUtf16(emojiDoc.resolveAnchor(eUndoAnchor)), 0)
+  const emoji = new SyncClient({ roomId: "undo-caret-emoji" })
+  emoji.applyLocalText("abc")
+  emoji.applyLocalText("😀abc")
+  const eUndo = emoji.undo()
+  assert.equal(emoji.getText(), "abc")
+  assert.ok(eUndo.caretAnchor)
+  assert.equal(emoji.getDoc().offsetToUtf16(emoji.resolveAnchor(eUndo.caretAnchor)), 0)
 
-  const eRedoOps = emojiDoc.redo()
-  assert.equal(emojiDoc.toString(), "😀abc")
-  const eRedoAnchor = anchorAfterLocalOps(emojiDoc, eRedoOps)
-  assert.ok(eRedoAnchor)
-  assert.equal(emojiDoc.offsetToUtf16(emojiDoc.resolveAnchor(eRedoAnchor)), 2)
+  const eRedo = emoji.redo()
+  assert.equal(emoji.getText(), "😀abc")
+  assert.ok(eRedo.caretAnchor)
+  assert.equal(emoji.getDoc().offsetToUtf16(emoji.resolveAnchor(eRedo.caretAnchor)), 2)
 })
 
 test("diffWords handles sparse edits on 300+ word documents without marking the middle replaced", () => {
@@ -300,14 +310,13 @@ test("diffWords handles sparse edits on 300+ word documents without marking the 
   )
 })
 
-test("RoomHub validates client input, rejects malformed ops like object values, and accepts emoji", () => {
-  const hub = new RoomHub()
+test("SyncRoom & parseClientMessage reject malformed ops like object values and accept emoji", () => {
+  const room = new SyncRoom({ roomId: "validate-room", ...COCOUNT_ROOM_OPTIONS })
+  room.connect("s1")
 
-  // Malformed: object value that would previously render as [object Object]
-  const badObj = hub.handleMessage(
-    {
+  assert.equal(
+    parseClientMessage({
       type: "ops",
-      replicaId: 500,
       ops: [
         {
           tag: "insert",
@@ -317,17 +326,12 @@ test("RoomHub validates client input, rejects malformed ops like object values, 
           value: { evil: true },
         },
       ],
-    },
-    1,
+    }),
+    null,
   )
-  assert.equal(badObj.dirty, false)
-  assert.equal(hub.getDoc().toString(), "")
-
-  // Malformed: multi-char string, empty string, left-of-root, invalid replicaId, invalid sync state
   assert.equal(
     parseClientMessage({
       type: "ops",
-      replicaId: 500,
       ops: [
         {
           tag: "insert",
@@ -343,7 +347,6 @@ test("RoomHub validates client input, rejects malformed ops like object values, 
   assert.equal(
     parseClientMessage({
       type: "ops",
-      replicaId: 500,
       ops: [
         {
           tag: "insert",
@@ -359,18 +362,16 @@ test("RoomHub validates client input, rejects malformed ops like object values, 
   assert.equal(
     parseClientMessage({
       type: "hello",
-      replicaId: 500,
-      state: { vv: { bad: 1 }, deleted: [] },
+      syncState: { vv: { bad: 1 }, deleted: [] },
     }),
     null,
   )
 
-  // Valid 2-UTF-16-unit emoji op passes validation cleanly
-  const alice = new FugueDoc(501)
-  const emojiOps = applyTextDiff(alice, "hi 😀")
-  const res = hub.handleMessage({ type: "ops", replicaId: alice.replicaId, ops: emojiOps }, 1)
-  assert.equal(res.dirty, true)
-  assert.equal(hub.getDoc().toString(), "hi 😀")
+  const alice = new SyncClient({ roomId: "validate-room" })
+  const emojiOps = alice.applyLocalText("hi 😀").ops
+  const res = room.handleOps("s1", emojiOps)
+  assert.equal(res.ok, true)
+  assert.equal(room.getText(), "hi 😀")
 })
 
 test("concurrent emoji replacements leave valid UTF-16 without lone surrogates", () => {
@@ -398,7 +399,7 @@ test("concurrent emoji replacements leave valid UTF-16 without lone surrogates",
   }
 })
 
-test("RoomClient clears cursor anchor on duplicate ops and drops departed BroadcastChannel peers", () => {
+test("RoomClient clears cursor anchor on duplicate ops, drops departed BroadcastChannel peers, and defers remote ops during IME composition", () => {
   const channels = new Map<string, Set<MockBroadcastChannel>>()
   class MockBroadcastChannel {
     name: string
@@ -456,15 +457,24 @@ test("RoomClient clears cursor anchor on duplicate ops and drops departed Broadc
     const ops = tab2.applyText("hello ")
     assert.equal(tab1.doc.toString(), "hello ")
     assert.equal(anchorEvents[anchorEvents.length - 1]?.changed, true)
-    // Simulate React useLayoutEffect consuming the anchor after text change
     pendingAnchorArmed = false
 
-    // Simulate the same ops arriving a second time (e.g., over WebSocket)
-    ;(tab1 as unknown as { applyRemoteWithHooks: (o: typeof ops) => void }).applyRemoteWithHooks(ops)
+    // Duplicate ops clear pending anchor immediately
+    ;(tab1 as unknown as { applyBroadcastOps: (o: typeof ops) => void }).applyBroadcastOps(ops)
     assert.equal(anchorEvents[anchorEvents.length - 1]?.changed, false)
     assert.equal(pendingAnchorArmed, false, "duplicate ops must clear pending anchor immediately")
 
-    // Simulate Tab 2 reloading 3 times: peer count must stay 2, then drop to 1 on close
+    // IME composition holds remote ops until setComposing(false)
+    tab1.setComposing(true)
+    tab2.applyText("hello REMOTE")
+    assert.equal(tab1.doc.toString(), "hello ", "remote edit must be deferred while composing")
+    tab1.applyText("hello 你好")
+    tab1.setComposing(false)
+    assert.ok(tab1.doc.toString().includes("你好"))
+    assert.ok(tab1.doc.toString().includes("REMOTE"))
+    assert.equal(tab1.doc.toString(), tab2.doc.toString())
+
+    // Peer count drops cleanly on tab close / reload
     tab2.destroy()
     assert.equal(tab1.peers, 1)
 
@@ -482,7 +492,7 @@ test("RoomClient clears cursor anchor on duplicate ops and drops departed Broadc
   }
 })
 
-test("RoomClient undoes and redoes a replaced selection in ONE atomic press", () => {
+test("RoomClient undoes and redoes a replaced selection in ONE atomic press (via fugue v0.2)", () => {
   const origBC = globalThis.BroadcastChannel
   const origWS = globalThis.WebSocket
   ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = undefined
@@ -491,19 +501,15 @@ test("RoomClient undoes and redoes a replaced selection in ONE atomic press", ()
   try {
     const client = new RoomClient("undo-replace-room", { onChange: () => {} })
     client.applyText("hello world")
-    // Replace "world" with "there" in a single textarea change (delete + insert)
     client.applyText("hello there")
     assert.equal(client.doc.toString(), "hello there")
 
-    // ONE Cmd+Z must revert straight back to "hello world" (no empty intermediate state!)
     client.undo()
     assert.equal(client.doc.toString(), "hello world")
 
-    // ONE Cmd+Shift+Z must reapply straight to "hello there"
     client.redo()
     assert.equal(client.doc.toString(), "hello there")
 
-    // Undo twice reaches empty cleanly
     client.undo()
     assert.equal(client.doc.toString(), "hello world")
     client.undo()
@@ -515,163 +521,54 @@ test("RoomClient undoes and redoes a replaced selection in ONE atomic press", ()
   }
 })
 
-test("RoomHub incremental persistedOps rows reconstruct identical FugueDoc via fromOps", () => {
-  const hub = new RoomHub()
-  const persistedRows: string[] = []
-  const alice = new FugueDoc(701)
-  const bob = new FugueDoc(702)
-
-  const ops1 = applyTextDiff(alice, "First sentence. ")
-  const act1 = hub.handleMessage({ type: "ops", replicaId: alice.replicaId, ops: ops1 }, 2)
-  assert.equal(act1.dirty, true)
-  assert.ok(act1.persistedOps && act1.persistedOps.length === ops1.length)
-  for (const op of act1.persistedOps) persistedRows.push(JSON.stringify(op))
-  bob.applyRemoteOps(ops1)
-
-  const ops2 = applyTextDiff(bob, "First sentence. Second sentence! 🚀")
-  const act2 = hub.handleMessage({ type: "ops", replicaId: bob.replicaId, ops: ops2 }, 2)
-  assert.equal(act2.dirty, true)
-  assert.ok(act2.persistedOps && act2.persistedOps.length === ops2.length)
-  for (const op of act2.persistedOps) persistedRows.push(JSON.stringify(op))
-
-  // Simulate DO restart reading individual SQLite rows
-  const replayed = persistedRows.map((raw) => JSON.parse(raw))
-  const reloadedHub = RoomHub.fromOps(replayed)
-  assert.equal(reloadedHub.getDoc().toString(), "First sentence. Second sentence! 🚀")
-  assert.equal(FugueDoc.treesEqual(hub.getDoc(), reloadedHub.getDoc()), true)
-})
-
-test("two peers typing concurrently at both ends lose zero characters when remote apply flushes DOM synchronously", () => {
-  const channels = new Map<string, Set<MockBC>>()
-  class MockBC {
-    name: string
-    onmessage: ((ev: MessageEvent) => void) | null = null
-    private closed = false
-    constructor(name: string) {
-      this.name = name
-      let set = channels.get(name)
-      if (!set) {
-        set = new Set()
-        channels.set(name, set)
-      }
-      set.add(this)
-    }
-    postMessage(data: unknown) {
-      if (this.closed) return
-      for (const peer of channels.get(this.name) ?? []) {
-        if (peer !== this && !peer.closed && peer.onmessage) {
-          peer.onmessage({ data } as MessageEvent)
-        }
-      }
-    }
-    close() {
-      this.closed = true
-      channels.get(this.name)?.delete(this)
-    }
-  }
-
-  const origBC = globalThis.BroadcastChannel
-  const origWS = globalThis.WebSocket
-  ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = MockBC
-  ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = undefined
-
-  try {
-    // Track each simulated textarea's DOM value + caret (updated synchronously in onAfterRemoteApply, matching flushSync!)
-    let domA = ""
-    let caretA = 0
-    let pendingAnchorA: ReturnType<FugueDoc["createAnchor"]> | null = null
-
-    let domB = ""
-    let caretB = 0
-    let pendingAnchorB: ReturnType<FugueDoc["createAnchor"]> | null = null
-
-    const clientA = new RoomClient("concurrent-typing-room", {
-      onBeforeRemoteApply: (doc) => {
-        pendingAnchorA = doc.createAnchor(doc.utf16ToOffset(caretA), "right")
-      },
-      onAfterRemoteApply: (doc, textChanged) => {
-        if (textChanged) {
-          domA = doc.toString()
-          if (pendingAnchorA) {
-            caretA = doc.offsetToUtf16(doc.resolveAnchor(pendingAnchorA))
-          }
-        }
-        pendingAnchorA = null
-      },
-      onChange: () => {},
-    })
-
-    const clientB = new RoomClient("concurrent-typing-room", {
-      onBeforeRemoteApply: (doc) => {
-        pendingAnchorB = doc.createAnchor(doc.utf16ToOffset(caretB), "right")
-      },
-      onAfterRemoteApply: (doc, textChanged) => {
-        if (textChanged) {
-          domB = doc.toString()
-          if (pendingAnchorB) {
-            caretB = doc.offsetToUtf16(doc.resolveAnchor(pendingAnchorB))
-          }
-        }
-        pendingAnchorB = null
-      },
-      onChange: () => {},
-    })
-
-    // Seed initial 500-char document
-    const seed = "base ".repeat(100)
-    clientA.applyText(seed)
-    domA = clientA.doc.toString()
-    caretA = 0 // Alice types at the start
-    caretB = domB.length // Bob types at the end
-
-    // Interleave 100 keystrokes from Alice at start and 100 keystrokes from Bob at end
-    for (let i = 0; i < 100; i++) {
-      const chA = "A"
-      domA = domA.slice(0, caretA) + chA + domA.slice(caretA)
-      caretA += 1
-      clientA.applyText(domA)
-
-      const chB = "B"
-      domB = domB.slice(0, caretB) + chB + domB.slice(caretB)
-      caretB += 1
-      clientB.applyText(domB)
-    }
-
-    assert.equal(clientA.doc.toString(), clientB.doc.toString())
-    assert.equal(domA, clientA.doc.toString())
-    assert.equal(domB, clientB.doc.toString())
-    assert.equal(clientA.doc.toString().length, seed.length + 200)
-    assert.equal(clientA.doc.toString().startsWith("A".repeat(100)), true)
-    assert.equal(clientA.doc.toString().endsWith("B".repeat(100)), true)
-
-    clientA.destroy()
-    clientB.destroy()
-  } finally {
-    ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = origBC
-    ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = origWS
-  }
-})
-
-test("RoomClient surfaces localStorage quota errors cleanly instead of failing silently", () => {
+test("RoomClient upgrades legacy v1 FugueDoc localStorage snapshot seamlessly & keeps dismissed storage warning dismissed", () => {
   const origBC = globalThis.BroadcastChannel
   const origWS = globalThis.WebSocket
   const origLS = globalThis.localStorage
   ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = undefined
   ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = undefined
+
+  // 1. Legacy v1 FugueDoc.save() upgrade
+  const store = new Map<string, string>()
+  const legacyDoc = new FugueDoc(12345)
+  legacyDoc.insert(0, "legacy offline draft")
+  store.set("cocount:v1:room:legacy-room", legacyDoc.save())
+
+  let failWrites = false
   ;(globalThis as unknown as { localStorage: unknown }).localStorage = {
-    getItem: () => null,
-    setItem: () => {
-      throw new Error("QuotaExceededError")
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      if (failWrites) throw new Error("QuotaExceededError")
+      store.set(k, v)
     },
-    removeItem: () => {},
+    removeItem: (k: string) => store.delete(k),
   }
 
   try {
-    const client = new RoomClient("quota-room", { onChange: () => {} })
-    client.applyText("hello")
-    assert.ok(client.storageWarning && client.storageWarning.includes("storage"))
+    const client = new RoomClient("legacy-room", { onChange: () => {} })
+    const getWarning = (): string | null => client.storageWarning
+    assert.equal(client.doc.toString(), "legacy offline draft")
+
+    // 2. Quota failure shows banner once; after Dismiss it does NOT reappear on the next keystroke!
+    failWrites = true
+    client.applyText("legacy offline draft!")
+    assert.ok(getWarning()?.includes("storage"))
+
     client.clearNotice()
-    assert.equal(client.storageWarning, null)
+    assert.equal(getWarning(), null)
+
+    client.applyText("legacy offline draft!!")
+    assert.equal(getWarning(), null, "dismissed storage warning must stay dismissed")
+
+    // If storage frees up later, warning resets so a future quota error warns again
+    failWrites = false
+    client.applyText("legacy offline draft!!!")
+    assert.equal(getWarning(), null)
+
+    failWrites = true
+    client.applyText("legacy offline draft!!!!")
+    assert.ok(getWarning()?.includes("storage"))
+
     client.destroy()
   } finally {
     ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = origBC

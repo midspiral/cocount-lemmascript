@@ -11,12 +11,13 @@
     "build": "npm run typecheck && vite build",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "test": "tsx --test test/cocount.test.ts",
+    "test:browser": "tsx test/browser.spec.mjs",
     "check:worker": "wrangler deploy --dry-run",
     "deploy": "npm run build && wrangler deploy",
-    "verify:all": "npm run build && npm test && npm run check:worker"
+    "verify:all": "npm run build && npm test && npm run test:browser && npm run check:worker"
   },
   "dependencies": {
-    "fugue-lemmascript": "github:midspiral/fugue-lemmascript",
+    "fugue-lemmascript": "github:midspiral/fugue-lemmascript#main",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },
@@ -26,9 +27,11 @@
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^4.5.0",
+    "playwright-core": "^1.59.0",
     "tsx": "^4.22.4",
     "typescript": "^5.8.0",
     "vite": "^6.2.0",
-    "wrangler": "^4.34.0"
+    "wrangler": "^4.34.0",
+    "ws": "^8.19.0"
   }
 }

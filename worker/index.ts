@@ -1,87 +1,162 @@
 import { DurableObject } from "cloudflare:workers"
-import type { FugueOp } from "fugue-lemmascript"
-import { parseClientMessage, parseFugueOp, sanitizeRoomId, type ServerMessage } from "../shared/protocol.js"
-import { RoomHub } from "../shared/room_hub.js"
+import {
+  FugueDoc,
+  SyncRoom,
+  chunkOps,
+  parseClientMessage,
+  parseFugueOp,
+  parseFugueOps,
+  type FugueOp,
+} from "fugue-lemmascript"
+import {
+  COCOUNT_ROOM_OPTIONS,
+  sanitizeRoomId,
+  type CocountServerMessage,
+} from "../shared/protocol.js"
 
 export interface Env {
   ASSETS: Fetcher
   ROOMS: DurableObjectNamespace<CocountRoom>
 }
 
-const LEGACY_STORAGE_KEY = "fugue_doc_v1"
+interface SocketAttachment {
+  sid: string
+  roomId: string
+}
+
+const LEGACY_KV_KEY = "fugue_doc_v1"
+const BATCH_ROW_CHUNK_SIZE = 2_000
 
 export class CocountRoom extends DurableObject<Env> {
-  private hub: RoomHub | null = null
-  private loading: Promise<RoomHub> | null = null
+  private room: SyncRoom | null = null
+  private loading: Promise<SyncRoom> | null = null
   private schemaReady = false
 
   private ensureSchema(): void {
     if (this.schemaReady) return
+    // Store one row per persisted op batch WITHOUT AUTOINCREMENT (1 SQLite row write per message,
+    // avoiding both per-op write amplification and sqlite_sequence overhead on the Free plan).
     this.ctx.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS fugue_ops (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        op_json TEXT NOT NULL
+      CREATE TABLE IF NOT EXISTS fugue_batches (
+        seq INTEGER PRIMARY KEY,
+        ops_json TEXT NOT NULL
       )
     `)
     this.schemaReady = true
   }
 
-  private appendOpRows(ops: FugueOp[]): void {
+  private appendBatchRows(ops: FugueOp[]): void {
     if (ops.length === 0) return
     this.ensureSchema()
+    const chunks = chunkOps(ops, BATCH_ROW_CHUNK_SIZE)
     this.ctx.storage.transactionSync(() => {
-      for (const op of ops) {
+      for (const batch of chunks) {
         this.ctx.storage.sql.exec(
-          "INSERT INTO fugue_ops (op_json) VALUES (?)",
-          JSON.stringify(op),
+          "INSERT INTO fugue_batches (ops_json) VALUES (?)",
+          JSON.stringify(batch),
         )
       }
     })
   }
 
-  private async ensureHub(): Promise<RoomHub> {
-    if (this.hub) return this.hub
+  private hasLegacyOpsTable(): boolean {
+    const rows = this.ctx.storage.sql
+      .exec<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'fugue_ops'",
+      )
+      .toArray()
+    return rows.length > 0
+  }
+
+  private async ensureRoom(roomId: string): Promise<SyncRoom> {
+    if (this.room) return this.room
     if (!this.loading) {
       this.loading = (async () => {
         this.ensureSchema()
-        const rows = this.ctx.storage.sql
-          .exec<{ op_json: string }>("SELECT op_json FROM fugue_ops ORDER BY seq ASC")
-          .toArray()
+        const batches: FugueOp[][] = []
 
-        if (rows.length > 0) {
-          const ops: FugueOp[] = []
-          for (const row of rows) {
+        // 1. Backward compatibility: read any legacy row-per-op `fugue_ops` rows first
+        if (this.hasLegacyOpsTable()) {
+          const legacyRows = this.ctx.storage.sql
+            .exec<{ op_json: string }>("SELECT op_json FROM fugue_ops ORDER BY seq ASC")
+            .toArray()
+          const legacyOps: FugueOp[] = []
+          for (const row of legacyRows) {
             try {
-              const op = parseFugueOp(JSON.parse(row.op_json))
-              if (op) ops.push(op)
+              const op = parseFugueOp(JSON.parse(row.op_json), { allowLegacySurrogate: true })
+              if (op) legacyOps.push(op)
             } catch {
               // Skip any corrupt row rather than losing the entire room
             }
           }
-          const hub = RoomHub.fromOps(ops)
-          this.hub = hub
-          return hub
+          if (legacyOps.length > 0) batches.push(legacyOps)
         }
 
-        // One-time migration from legacy single-value KV snapshot to row-per-op SQLite storage
-        const legacySaved = await this.ctx.storage.get<string>(LEGACY_STORAGE_KEY)
-        if (legacySaved) {
-          const hub = new RoomHub(legacySaved)
-          const opLog = hub.getDoc().getOpLog()
-          if (opLog.length > 0) {
-            this.appendOpRows(opLog)
+        // 2. Read current row-per-batch `fugue_batches` rows
+        const batchRows = this.ctx.storage.sql
+          .exec<{ ops_json: string }>("SELECT ops_json FROM fugue_batches ORDER BY seq ASC")
+          .toArray()
+        for (const row of batchRows) {
+          try {
+            const ops = parseFugueOps(JSON.parse(row.ops_json), {
+              maxOps: 500_000,
+              allowLegacySurrogate: true,
+            })
+            if (ops && ops.length > 0) batches.push(ops)
+          } catch {
+            // Skip any corrupt row rather than losing the entire room
           }
-          await this.ctx.storage.delete(LEGACY_STORAGE_KEY)
-          this.hub = hub
-          return hub
         }
 
-        const hub = new RoomHub()
-        this.hub = hub
-        return hub
-      })()
+        // 3. One-time migration from legacy single-value KV snapshot if SQLite is empty
+        if (batches.length === 0) {
+          const legacySaved = await this.ctx.storage.get<string>(LEGACY_KV_KEY)
+          if (legacySaved) {
+            try {
+              const legacyDoc = FugueDoc.load(legacySaved, 1)
+              const opLog = legacyDoc.getOpLog()
+              if (opLog.length > 0) {
+                this.appendBatchRows(opLog)
+                batches.push(opLog)
+              }
+              await this.ctx.storage.delete(LEGACY_KV_KEY)
+            } catch {
+              // Ignore corrupt legacy KV snapshot
+            }
+          }
+        }
+
+        const room = SyncRoom.fromOpBatches(batches, {
+          roomId,
+          ...COCOUNT_ROOM_OPTIONS,
+        })
+
+        // Re-register any already-accepted hibernated WebSockets seamlessly on wakeup
+        for (const ws of this.activeSockets()) {
+          const att = this.readAttachment(ws)
+          if (att) room.connect(att.sid)
+        }
+
+        this.room = room
+        return room
+      })().catch((err) => {
+        this.loading = null
+        throw err
+      })
     }
     return this.loading
+  }
+
+  private readAttachment(ws: WebSocket): SocketAttachment | null {
+    try {
+      const raw = ws.deserializeAttachment() as Partial<SocketAttachment> | null
+      if (raw && typeof raw.sid === "string" && raw.sid.length > 0 && typeof raw.roomId === "string" && raw.roomId.length > 0) {
+        return { sid: raw.sid, roomId: raw.roomId }
+      }
+    } catch {
+      // Ignore malformed attachment
+    }
+    return null
   }
 
   private activeSockets(exclude?: WebSocket): WebSocket[] {
@@ -91,7 +166,7 @@ export class CocountRoom extends DurableObject<Env> {
     })
   }
 
-  private sendWs(ws: WebSocket, msg: ServerMessage): void {
+  private sendWs(ws: WebSocket, msg: CocountServerMessage): void {
     try {
       ws.send(JSON.stringify(msg))
     } catch {
@@ -99,7 +174,7 @@ export class CocountRoom extends DurableObject<Env> {
     }
   }
 
-  private broadcast(msg: ServerMessage, exclude?: WebSocket): void {
+  private broadcast(msg: CocountServerMessage, exclude?: WebSocket): void {
     const payload = JSON.stringify(msg)
     for (const ws of this.activeSockets(exclude)) {
       try {
@@ -112,7 +187,10 @@ export class CocountRoom extends DurableObject<Env> {
 
   private broadcastPeerCount(exclude?: WebSocket): void {
     const sockets = this.activeSockets(exclude)
-    const payload = JSON.stringify({ type: "peers", peers: sockets.length } satisfies ServerMessage)
+    const payload = JSON.stringify({
+      type: "peers",
+      peers: sockets.length,
+    } satisfies CocountServerMessage)
     for (const ws of sockets) {
       try {
         ws.send(payload)
@@ -122,17 +200,36 @@ export class CocountRoom extends DurableObject<Env> {
     }
   }
 
+  private closeSocket(ws: WebSocket, code: number, reason: string): void {
+    const att = this.readAttachment(ws)
+    if (att && this.room) {
+      this.room.disconnect(att.sid)
+    }
+    try {
+      ws.close(code, reason)
+    } catch {
+      // Already closed
+    }
+  }
+
   async fetch(request: Request): Promise<Response> {
     const upgrade = request.headers.get("Upgrade")
     if (!upgrade || upgrade.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket upgrade", { status: 426 })
     }
 
-    await this.ensureHub()
+    const url = new URL(request.url)
+    const wsMatch = url.pathname.match(/^\/api\/room\/([^/]+)\/ws$/)
+    const roomId = wsMatch ? sanitizeRoomId(decodeURIComponent(wsMatch[1])) : "default"
+
+    const room = await this.ensureRoom(roomId)
 
     const pair = new WebSocketPair()
     const [client, server] = Object.values(pair)
+    const sid = crypto.randomUUID()
+    server.serializeAttachment({ sid, roomId } satisfies SocketAttachment)
     this.ctx.acceptWebSocket(server)
+    room.connect(sid)
 
     this.broadcastPeerCount()
     return new Response(null, { status: 101, webSocket: client })
@@ -140,59 +237,72 @@ export class CocountRoom extends DurableObject<Env> {
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== "string") return
+    const att = this.readAttachment(ws)
+    if (!att) {
+      this.closeSocket(ws, 1011, "missing session")
+      return
+    }
+
     let raw: unknown
     try {
       raw = JSON.parse(message)
     } catch {
       return
     }
-    const parsed = parseClientMessage(raw)
+    const parsed = parseClientMessage(raw, {
+      maxOps: COCOUNT_ROOM_OPTIONS.maxOpsPerMessage,
+    })
     if (!parsed) return
 
-    const hub = await this.ensureHub()
-    const peers = this.activeSockets().length
-    const action = hub.handleMessage(parsed, peers)
+    const room = await this.ensureRoom(att.roomId)
+    room.connect(att.sid)
 
-    if (action.dirty) {
-      const toPersist = action.persistedOps ?? []
-      try {
-        this.appendOpRows(toPersist)
-      } catch (err) {
-        // Reset in-memory hub so it reloads strictly from durable SQLite on next message
-        this.hub = null
-        this.loading = null
-        const detail = err instanceof Error ? err.message : "storage error"
-        console.error("CocountRoom storage error:", detail)
-        this.sendWs(ws, {
-          type: "error",
-          message: "Could not save your edit — room storage limit reached.",
-        })
+    if (parsed.type === "hello") {
+      const res = room.handleHello(att.sid, parsed)
+      if (!res.ok) {
+        this.closeSocket(ws, 1011, res.reason)
         return
       }
+      this.sendWs(ws, res.welcome)
+      this.sendWs(ws, { type: "peers", peers: this.activeSockets().length })
+      return
     }
-    if (action.reply) {
-      this.sendWs(ws, action.reply)
-    }
-    if (action.broadcast) {
-      this.broadcast(action.broadcast, ws)
+
+    if (parsed.type === "ops") {
+      const res = await room.handleOpsAsync(att.sid, parsed.ops, async (newlyApplied) => {
+        this.appendBatchRows(newlyApplied)
+      })
+      if (res.ok) {
+        this.sendWs(ws, res.ack)
+        if (res.broadcast) {
+          this.broadcast(res.broadcast, ws)
+        }
+      } else if (res.rejected) {
+        this.sendWs(ws, res.rejected)
+      } else if (res.shouldCloseSocket) {
+        const detail =
+          res.saveError instanceof Error
+            ? res.saveError.message
+            : res.reason ?? "storage error"
+        console.error("CocountRoom storage/session error:", detail)
+        this.sendWs(ws, {
+          type: "error",
+          message: "Could not save your edit — reconnecting to retry.",
+        })
+        // Close with 1011 so the client reconnects, resyncs, and resends unacked ops!
+        this.closeSocket(ws, 1011, "save failed")
+        this.broadcastPeerCount(ws)
+      }
     }
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
-    try {
-      ws.close(1000, "closed")
-    } catch {
-      // Already closed
-    }
+    this.closeSocket(ws, 1000, "closed")
     this.broadcastPeerCount(ws)
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
-    try {
-      ws.close(1011, "error")
-    } catch {
-      // Already closed
-    }
+    this.closeSocket(ws, 1011, "error")
     this.broadcastPeerCount(ws)
   }
 }

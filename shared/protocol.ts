@@ -1,24 +1,62 @@
-import type { FugueId, FugueOp, Side, SyncState } from "fugue-lemmascript"
+import {
+  parseClientMessage,
+  parseFugueOp,
+  parseFugueOps,
+  parseServerMessage,
+  parseSyncState,
+  type FugueOp,
+  type SyncClientMessage,
+  type SyncServerMessage,
+  type SyncState,
+} from "fugue-lemmascript"
 
-/** Client -> Cloudflare Durable Object messages */
-export type ClientMessage =
-  | { type: "hello"; replicaId: number; state: SyncState }
-  | { type: "ops"; replicaId: number; ops: FugueOp[] }
-  | { type: "delta"; replicaId: number; ops: FugueOp[] }
+export {
+  parseClientMessage,
+  parseFugueOp,
+  parseFugueOps,
+  parseSyncState,
+  type SyncClientMessage,
+  type SyncServerMessage,
+}
 
-/** Cloudflare Durable Object -> Client messages */
-export type ServerMessage =
-  | { type: "sync"; ops: FugueOp[]; state: SyncState; peers: number }
-  | { type: "ops"; from: number; ops: FugueOp[] }
+/** Shared `SyncRoom` limits used by both the Cloudflare Durable Object and tests. */
+export const COCOUNT_ROOM_OPTIONS = {
+  maxNodes: 250_000,
+  maxOpsPerMessage: 4_000,
+  allowLegacySurrogate: false,
+} as const
+
+/** Cloudflare Durable Object -> Client messages (`fugue-lemmascript` sync + Cocount presence/errors). */
+export type CocountServerMessage =
+  | SyncServerMessage
   | { type: "peers"; peers: number }
   | { type: "error"; message: string }
 
-/** Local same-browser BroadcastChannel messages (works offline across tabs) */
+/** Local same-browser BroadcastChannel messages (works offline across tabs in the same room). */
 export type TabMessage =
-  | { type: "ops"; from: number; ops: FugueOp[] }
-  | { type: "sync-req"; from: number; state: SyncState }
-  | { type: "sync-res"; from: number; to: number; ops: FugueOp[] }
-  | { type: "bye"; from: number }
+  | { type: "ops"; roomId: string; from: number; ops: FugueOp[] }
+  | { type: "sync-req"; roomId: string; from: number; state: SyncState }
+  | { type: "sync-res"; roomId: string; from: number; to: number; ops: FugueOp[] }
+  | { type: "bye"; roomId: string; from: number }
+
+export function parseCocountServerMessage(raw: unknown): CocountServerMessage | null {
+  const syncMsg = parseServerMessage(raw, { maxOps: 500_000 })
+  if (syncMsg) return syncMsg
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  if (
+    rec.type === "peers" &&
+    typeof rec.peers === "number" &&
+    Number.isSafeInteger(rec.peers) &&
+    rec.peers >= 0
+  ) {
+    return { type: "peers", peers: rec.peers }
+  }
+  if (rec.type === "error" && typeof rec.message === "string") {
+    return { type: "error", message: rec.message }
+  }
+  return null
+}
 
 export function sanitizeRoomId(raw: string): string {
   const cleaned = raw
@@ -52,132 +90,4 @@ export function generateRoomId(): string {
     hex += bytes[i].toString(16).padStart(2, "0")
   }
   return hex
-}
-
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v)
-}
-
-function isNonNegSafeInt(v: unknown): v is number {
-  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0
-}
-
-function isPositiveSafeInt(v: unknown): v is number {
-  return typeof v === "number" && Number.isSafeInteger(v) && v >= 1
-}
-
-function isNonNegIntKey(k: string): boolean {
-  if (k.length === 0) return false
-  const n = Number(k)
-  return Number.isSafeInteger(n) && n >= 0 && String(n) === k
-}
-
-function parseNodeId(raw: unknown, allowRoot: boolean): FugueId | null {
-  if (!isPlainObject(raw)) return null
-  const { replica, counter } = raw
-  if (allowRoot && replica === 0 && counter === 0) {
-    return { replica: 0, counter: 0 }
-  }
-  if (!isPositiveSafeInt(replica) || !isPositiveSafeInt(counter)) {
-    return null
-  }
-  return { replica, counter }
-}
-
-/**
- * Strictly validate and sanitize a `FugueOp` from untrusted JSON.
- * Accepts exactly 1 Unicode code point per insert op (UTF-16 length 1 or 2 for emoji)
- * and rejects non-strings, objects, multi-character strings, invalid IDs, and left-of-root ops.
- */
-export function parseFugueOp(raw: unknown): FugueOp | null {
-  if (!isPlainObject(raw)) return null
-  if (raw.tag === "insert") {
-    const id = parseNodeId(raw.id, false)
-    const parent = parseNodeId(raw.parent, true)
-    if (!id || !parent) return null
-    const side: Side | null = raw.side === "left" || raw.side === "right" ? raw.side : null
-    if (!side) return null
-    if (parent.replica === 0 && parent.counter === 0 && side === "left") return null
-    if (typeof raw.value !== "string") return null
-    if (raw.value.length === 1) {
-      // Single UTF-16 code unit
-    } else if (raw.value.length === 2) {
-      // Must be a valid surrogate pair (one astral Unicode code point, e.g. emoji)
-      const hi = raw.value.charCodeAt(0)
-      const lo = raw.value.charCodeAt(1)
-      if (hi < 0xd800 || hi > 0xdbff || lo < 0xdc00 || lo > 0xdfff) return null
-    } else {
-      return null
-    }
-    return { tag: "insert", id, parent, side, value: raw.value }
-  }
-  if (raw.tag === "delete") {
-    const target = parseNodeId(raw.target, false)
-    if (!target) return null
-    return { tag: "delete", target }
-  }
-  return null
-}
-
-function isDotKey(raw: unknown): raw is string {
-  if (typeof raw !== "string") return false
-  const colon = raw.indexOf(":")
-  if (colon <= 0 || colon !== raw.lastIndexOf(":")) return false
-  const left = raw.slice(0, colon)
-  const right = raw.slice(colon + 1)
-  if (!isNonNegIntKey(left) || !isNonNegIntKey(right)) return false
-  return Number(left) >= 1 && Number(right) >= 1
-}
-
-/** Strictly validate and sanitize a `SyncState` (Dotted Version Vector) from untrusted JSON. */
-export function parseSyncState(raw: unknown): SyncState | null {
-  if (!isPlainObject(raw)) return null
-  if (!isPlainObject(raw.vv)) return null
-  if (!Array.isArray(raw.dots)) return null
-  if (!Array.isArray(raw.deleted)) return null
-
-  const vv: Record<number, number> = {}
-  for (const [k, v] of Object.entries(raw.vv)) {
-    if (!isNonNegIntKey(k) || !isNonNegSafeInt(v)) return null
-    vv[Number(k)] = v
-  }
-
-  const dots: string[] = []
-  for (const item of raw.dots) {
-    if (!isDotKey(item)) return null
-    dots.push(item)
-  }
-
-  const deleted: string[] = []
-  for (const item of raw.deleted) {
-    if (!isDotKey(item)) return null
-    deleted.push(item)
-  }
-
-  return { vv, dots, deleted }
-}
-
-/** Strictly validate and sanitize a `ClientMessage` from untrusted JSON. */
-export function parseClientMessage(raw: unknown): ClientMessage | null {
-  if (!isPlainObject(raw)) return null
-  if (!isPositiveSafeInt(raw.replicaId)) return null
-
-  if (raw.type === "hello") {
-    const state = parseSyncState(raw.state)
-    if (!state) return null
-    return { type: "hello", replicaId: raw.replicaId, state }
-  }
-
-  if (raw.type === "ops" || raw.type === "delta") {
-    if (!Array.isArray(raw.ops)) return null
-    const ops: FugueOp[] = []
-    for (const item of raw.ops) {
-      const op = parseFugueOp(item)
-      if (!op) return null
-      ops.push(op)
-    }
-    return { type: raw.type, replicaId: raw.replicaId, ops }
-  }
-
-  return null
 }

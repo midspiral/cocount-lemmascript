@@ -25,5 +25,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Typecheck, build, and test
+      - name: Install Chromium for Playwright browser tests
+        run: npx playwright-core install --with-deps chromium
+
+      - name: Typecheck, build, unit tests, browser tests, and worker check
         run: npm run verify:all

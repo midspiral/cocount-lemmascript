@@ -1,10 +1,17 @@
 import {
   FugueDoc,
-  applyTextDiff,
+  SyncClient,
+  parseFugueOps,
   type CursorAnchor,
   type FugueOp,
+  type SyncClientMessage,
+  type SyncRejectedMessage,
+  type SyncWelcomeMessage,
 } from "fugue-lemmascript"
-import type { ClientMessage, ServerMessage, TabMessage } from "../shared/protocol.js"
+import {
+  parseCocountServerMessage,
+  type TabMessage,
+} from "../shared/protocol.js"
 
 export type ConnectionStatus = "connecting" | "online" | "offline"
 
@@ -24,60 +31,40 @@ export interface RoomClientCallbacks {
   onError?: (message: string) => void
 }
 
-/**
- * Compute a tombstone-safe `CursorAnchor` for the caret after a local `undo()` or `redo()`.
- * - For re-inserted ops (undo of delete / redo of insert): places caret right after the restored run.
- * - For deleted ops (undo of insert / redo of delete): places caret at the deletion point.
- */
-export function anchorAfterLocalOps(doc: FugueDoc, ops: FugueOp[]): CursorAnchor | null {
-  if (ops.length === 0) return null
-  let bestAnchor: CursorAnchor | null = null
-  let bestOffset = -1
-  let isInsertBatch = false
-
-  for (const op of ops) {
-    if (op.tag === "insert") {
-      isInsertBatch = true
-      const anchor: CursorAnchor = { id: op.id, bias: "right" }
-      const offset = doc.resolveAnchor(anchor)
-      if (bestAnchor === null || offset > bestOffset) {
-        bestAnchor = anchor
-        bestOffset = offset
-      }
-    }
-  }
-  if (isInsertBatch && bestAnchor) return bestAnchor
-
-  for (const op of ops) {
-    if (op.tag === "delete") {
-      const anchor: CursorAnchor = { id: op.target, bias: "left" }
-      const offset = doc.resolveAnchor(anchor)
-      if (bestAnchor === null || offset < bestOffset) {
-        bestAnchor = anchor
-        bestOffset = offset
-      }
-    }
-  }
-  return bestAnchor
-}
-
-function randomClientReplicaId(): number {
-  // Reserve replicaId 1 for the Durable Object sentinel; clients use 100,000..999,999,999
-  if (typeof crypto !== "undefined" && crypto.getRandomValues) {
-    const buf = new Uint32Array(1)
-    crypto.getRandomValues(buf)
-    return 100_000 + (buf[0] % 899_999_999)
-  }
-  return Math.floor(100_000 + Math.random() * 899_999_999)
-}
+const INITIAL_RECONNECT_DELAY_MS = 500
+const MAX_RECONNECT_DELAY_MS = 15_000
 
 function storageKey(roomId: string): string {
   return `cocount:v1:room:${roomId}`
 }
 
+function loadSyncClientForRoom(roomId: string): SyncClient {
+  if (typeof localStorage === "undefined") {
+    return new SyncClient({ roomId })
+  }
+  const saved = localStorage.getItem(storageKey(roomId))
+  if (!saved) return new SyncClient({ roomId })
+
+  // 1. Current `SyncClient` v5 snapshot (preserves roomId, unacked ops, and rejectedRecoveryText)
+  try {
+    return SyncClient.load(saved, { roomId })
+  } catch {
+    // Fall through to check legacy v1 FugueDoc snapshot
+  }
+
+  // 2. Seamless one-time upgrade from legacy v1 `FugueDoc.save()` localStorage snapshot
+  try {
+    const legacy = FugueDoc.load(saved, 1)
+    const opLog = legacy.getOpLog()
+    return new SyncClient({ roomId, committedOps: [], unsyncedOps: opLog })
+  } catch {
+    return new SyncClient({ roomId })
+  }
+}
+
 export class RoomClient {
   readonly roomId: string
-  readonly doc: FugueDoc
+  readonly sync: SyncClient
   status: ConnectionStatus = "connecting"
   peers = 1
   error: string | null = null
@@ -87,31 +74,25 @@ export class RoomClient {
   private ws: WebSocket | null = null
   private bc: BroadcastChannel | null = null
   private reconnectTimer: number | null = null
+  private reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS
   private closed = false
+  private composing = false
+  private deferredWelcome: SyncWelcomeMessage | null = null
+  private deferredWsOps: FugueOp[] = []
+  private deferredBcOps: FugueOp[] = []
+  private deferredRejects: SyncRejectedMessage[] = []
+  private storageWarningDismissed = false
   private localTabPeers = new Set<number>()
   private wsPeers = 0
-  private undoGroupSizes: number[] = []
-  private redoGroupSizes: number[] = []
-  private unsubDoc: () => void
+  private unsubSync: () => void
   private handlePageHide: (() => void) | null = null
 
   constructor(roomId: string, callbacks: RoomClientCallbacks) {
     this.roomId = roomId
     this.callbacks = callbacks
+    this.sync = loadSyncClientForRoom(roomId)
 
-    const replicaId = randomClientReplicaId()
-    const saved = typeof localStorage !== "undefined" ? localStorage.getItem(storageKey(roomId)) : null
-    if (saved) {
-      try {
-        this.doc = FugueDoc.load(saved, replicaId)
-      } catch {
-        this.doc = new FugueDoc(replicaId)
-      }
-    } else {
-      this.doc = new FugueDoc(replicaId)
-    }
-
-    this.unsubDoc = this.doc.subscribe(() => {
+    this.unsubSync = this.sync.subscribe(() => {
       this.persist()
       this.callbacks.onChange()
     })
@@ -120,22 +101,37 @@ export class RoomClient {
     this.connectWebSocket()
   }
 
+  get doc(): FugueDoc {
+    return this.sync.getDoc()
+  }
+
+  get rejectedRecoveryText(): string {
+    return this.sync.getRejectedRecoveryText()
+  }
+
   private persist(): void {
     if (typeof localStorage === "undefined") return
     try {
-      localStorage.setItem(storageKey(this.roomId), this.doc.save())
-      if (this.storageWarning !== null) {
+      localStorage.setItem(storageKey(this.roomId), this.sync.save())
+      if (this.storageWarning !== null || this.storageWarningDismissed) {
         this.storageWarning = null
+        this.storageWarningDismissed = false
       }
     } catch {
-      this.storageWarning =
-        "Browser offline storage is full (~5 MB) — edits still sync online, but won't be cached locally."
+      if (!this.storageWarningDismissed) {
+        this.storageWarning =
+          "Browser offline storage is full (~5 MB) — edits still sync online, but won't be cached locally."
+      }
     }
   }
 
   clearNotice(): void {
     this.error = null
-    this.storageWarning = null
+    if (this.storageWarning !== null) {
+      this.storageWarning = null
+      this.storageWarningDismissed = true
+    }
+    this.sync.clearRejectedRecoveryText()
     this.callbacks.onChange()
   }
 
@@ -147,13 +143,67 @@ export class RoomClient {
     }
   }
 
-  private applyRemoteWithHooks(ops: FugueOp[]): void {
+  private applyRemoteWithHooks(apply: () => boolean): void {
+    const doc = this.doc
+    const prevText = doc.toString()
+    this.callbacks.onBeforeRemoteApply?.(doc)
+    const mutated = apply()
+    const afterDoc = this.doc
+    const textChanged = mutated && afterDoc.toString() !== prevText
+    this.callbacks.onAfterRemoteApply?.(afterDoc, textChanged)
+  }
+
+  /**
+   * Hold incoming remote edits while an IME composition (e.g. CJK / mobile keyboard)
+   * is active so mid-composition DOM flushes never corrupt preedit text (`ni你好`).
+   */
+  setComposing(composing: boolean): void {
+    if (this.composing === composing) return
+    this.composing = composing
+    if (!composing) {
+      this.flushDeferredRemote()
+    }
+  }
+
+  private flushDeferredRemote(): void {
+    if (this.deferredWelcome) {
+      const msg = this.deferredWelcome
+      this.deferredWelcome = null
+      this.handleWelcome(msg)
+    }
+    if (this.deferredWsOps.length > 0) {
+      const ops = this.deferredWsOps
+      this.deferredWsOps = []
+      this.applyRemoteWithHooks(() => this.sync.onRemoteOps(ops).applied > 0)
+    }
+    if (this.deferredBcOps.length > 0) {
+      const ops = this.deferredBcOps
+      this.deferredBcOps = []
+      this.applyBroadcastOps(ops)
+    }
+    if (this.deferredRejects.length > 0) {
+      const rejects = this.deferredRejects
+      this.deferredRejects = []
+      for (const msg of rejects) {
+        this.handleRejected(msg)
+      }
+    }
+  }
+
+  private applyBroadcastOps(ops: FugueOp[]): void {
     if (ops.length === 0) return
-    const prevText = this.doc.toString()
-    this.callbacks.onBeforeRemoteApply?.(this.doc)
-    const { applied } = this.doc.applyRemoteOps(ops)
-    const textChanged = applied > 0 && this.doc.toString() !== prevText
-    this.callbacks.onAfterRemoteApply?.(this.doc, textChanged)
+    this.applyRemoteWithHooks(() => {
+      if (this.sync.isConnected()) {
+        return this.sync.onRemoteOps(ops).applied > 0
+      }
+      // Offline same-browser BroadcastChannel sync: integrate directly into the room's FugueDoc
+      // so both tabs converge offline and upload the merged DVV delta on next `welcome`.
+      const res = this.doc.applyRemoteOps(ops)
+      if (res.applied > 0) {
+        this.persist()
+      }
+      return res.applied > 0
+    })
   }
 
   private sendTabBye(): void {
@@ -161,7 +211,8 @@ export class RoomClient {
     try {
       this.bc.postMessage({
         type: "bye",
-        from: this.doc.replicaId,
+        roomId: this.roomId,
+        from: this.sync.getReplicaId(),
       } satisfies TabMessage)
     } catch {
       // Channel already closed
@@ -175,7 +226,14 @@ export class RoomClient {
 
     bc.onmessage = (ev: MessageEvent<TabMessage>) => {
       const msg = ev.data
-      if (!msg || typeof msg !== "object" || msg.from === this.doc.replicaId) return
+      if (
+        !msg ||
+        typeof msg !== "object" ||
+        msg.roomId !== this.roomId ||
+        msg.from === this.sync.getReplicaId()
+      ) {
+        return
+      }
 
       if (msg.type === "bye") {
         this.localTabPeers.delete(msg.from)
@@ -188,17 +246,26 @@ export class RoomClient {
       this.updatePeerCount()
 
       if (msg.type === "ops") {
-        this.applyRemoteWithHooks(msg.ops)
+        const ops = parseFugueOps(msg.ops, { maxOps: 500_000, allowLegacySurrogate: true })
+        if (ops && ops.length > 0) {
+          if (this.composing) this.deferredBcOps.push(...ops)
+          else this.applyBroadcastOps(ops)
+        }
       } else if (msg.type === "sync-req") {
         const delta = this.doc.exportDelta(msg.state)
         bc.postMessage({
           type: "sync-res",
-          from: this.doc.replicaId,
+          roomId: this.roomId,
+          from: this.sync.getReplicaId(),
           to: msg.from,
           ops: delta,
         } satisfies TabMessage)
-      } else if (msg.type === "sync-res" && msg.to === this.doc.replicaId) {
-        this.applyRemoteWithHooks(msg.ops)
+      } else if (msg.type === "sync-res" && msg.to === this.sync.getReplicaId()) {
+        const ops = parseFugueOps(msg.ops, { maxOps: 500_000, allowLegacySurrogate: true })
+        if (ops && ops.length > 0) {
+          if (this.composing) this.deferredBcOps.push(...ops)
+          else this.applyBroadcastOps(ops)
+        }
       }
       this.callbacks.onChange()
     }
@@ -212,7 +279,8 @@ export class RoomClient {
 
     bc.postMessage({
       type: "sync-req",
-      from: this.doc.replicaId,
+      roomId: this.roomId,
+      from: this.sync.getReplicaId(),
       state: this.doc.getSyncState(),
     } satisfies TabMessage)
   }
@@ -222,9 +290,55 @@ export class RoomClient {
     return `${proto}//${window.location.host}/api/room/${encodeURIComponent(this.roomId)}/ws`
   }
 
-  private sendWs(msg: ClientMessage): void {
+  private sendWs(msg: SyncClientMessage): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg))
+    }
+  }
+
+  private handleWelcome(msg: SyncWelcomeMessage): void {
+    let welcomeRes: ReturnType<SyncClient["onWelcome"]> | null = null
+    this.applyRemoteWithHooks(() => {
+      welcomeRes = this.sync.onWelcome(msg)
+      return welcomeRes.mismatch === null && msg.delta.length > 0
+    })
+    if (!welcomeRes) return
+    const res = welcomeRes as ReturnType<SyncClient["onWelcome"]>
+
+    if (res.mismatch) {
+      this.status = "offline"
+      this.error = `Room identity mismatch (${res.mismatch.reason}).`
+      this.callbacks.onError?.(this.error)
+      this.ws?.close(1008, res.mismatch.reason)
+      this.callbacks.onChange()
+      return
+    }
+
+    this.status = "online"
+    if (res.chunks.length === 0) {
+      this.reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS
+      this.error = null
+    }
+    this.updatePeerCount()
+    for (const ops of res.chunks) {
+      this.sendWs({ type: "ops", ops })
+    }
+    this.callbacks.onChange()
+  }
+
+  private handleRejected(msg: SyncRejectedMessage): void {
+    let rb: ReturnType<SyncClient["onRejected"]> | null = null
+    this.applyRemoteWithHooks(() => {
+      rb = this.sync.onRejected(msg)
+      return !rb.ignored
+    })
+    if (!rb) return
+    const res = rb as ReturnType<SyncClient["onRejected"]>
+    if (!res.ignored) {
+      this.error = `Edit rejected by server (${res.reason}).`
+      this.callbacks.onError?.(this.error)
+      this.sendWs(res.resyncHello)
+      this.callbacks.onChange()
     }
   }
 
@@ -243,45 +357,52 @@ export class RoomClient {
     this.ws = ws
 
     ws.onopen = () => {
-      if (this.closed) {
+      if (this.closed || this.ws !== ws) {
         ws.close()
         return
       }
-      this.status = "online"
-      this.sendWs({
-        type: "hello",
-        replicaId: this.doc.replicaId,
-        state: this.doc.getSyncState(),
-      })
-      this.callbacks.onChange()
+      this.sendWs(this.sync.createHelloMessage())
     }
 
     ws.onmessage = (ev) => {
-      if (typeof ev.data !== "string") return
-      let msg: ServerMessage
+      if (this.ws !== ws || typeof ev.data !== "string") return
+      let raw: unknown
       try {
-        msg = JSON.parse(ev.data) as ServerMessage
+        raw = JSON.parse(ev.data)
       } catch {
         return
       }
+      const msg = parseCocountServerMessage(raw)
+      if (!msg) return
 
-      if (msg.type === "sync") {
-        this.wsPeers = msg.peers
-        this.updatePeerCount()
-        this.applyRemoteWithHooks(msg.ops)
-        // Push back any offline edits that the Durable Object is missing
-        const missingForServer = this.doc.exportDelta(msg.state)
-        if (missingForServer.length > 0) {
-          this.sendWs({
-            type: "delta",
-            replicaId: this.doc.replicaId,
-            ops: missingForServer,
-          })
+      if (msg.type === "welcome") {
+        if (this.composing) {
+          this.deferredWelcome = msg
+        } else {
+          this.handleWelcome(msg)
         }
-        this.callbacks.onChange()
       } else if (msg.type === "ops") {
-        if (msg.from !== this.doc.replicaId) {
-          this.applyRemoteWithHooks(msg.ops)
+        if (this.composing) {
+          this.deferredWsOps.push(...msg.ops)
+        } else {
+          this.applyRemoteWithHooks(() => this.sync.onRemoteOps(msg.ops).applied > 0)
+        }
+      } else if (msg.type === "ack") {
+        const ackRes = this.sync.onAck(msg.keys)
+        if (ackRes.needsResync) {
+          this.sendWs(this.sync.createHelloMessage())
+        } else {
+          this.reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS
+          if (this.error !== null) {
+            this.error = null
+            this.callbacks.onChange()
+          }
+        }
+      } else if (msg.type === "rejected") {
+        if (this.composing) {
+          this.deferredRejects.push(msg)
+        } else {
+          this.handleRejected(msg)
         }
       } else if (msg.type === "peers") {
         this.wsPeers = msg.peers
@@ -295,8 +416,13 @@ export class RoomClient {
     }
 
     ws.onclose = () => {
-      if (this.ws === ws) this.ws = null
+      if (this.ws !== ws) return
+      this.ws = null
       this.wsPeers = 0
+      this.deferredWelcome = null
+      this.deferredWsOps = []
+      this.deferredRejects = []
+      this.sync.onDisconnect()
       if (!this.closed) {
         this.status = "offline"
         this.updatePeerCount()
@@ -312,82 +438,55 @@ export class RoomClient {
 
   private scheduleReconnect(): void {
     if (this.closed || this.reconnectTimer !== null) return
+    const delay = this.reconnectDelayMs
+    this.reconnectDelayMs = Math.min(MAX_RECONNECT_DELAY_MS, delay * 2)
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null
       this.connectWebSocket()
-    }, 2000)
+    }, delay)
   }
 
-  private emitLocalOps(ops: FugueOp[]): void {
-    if (ops.length === 0) return
-    this.sendWs({
-      type: "ops",
-      replicaId: this.doc.replicaId,
-      ops,
-    })
+  private emitLocalResult(res: { ops: FugueOp[]; chunks: FugueOp[][] }): void {
+    if (res.ops.length === 0) return
+    if (this.sync.isConnected()) {
+      for (const ops of res.chunks) {
+        this.sendWs({ type: "ops", ops })
+      }
+    }
     if (this.bc) {
       this.bc.postMessage({
         type: "ops",
-        from: this.doc.replicaId,
-        ops,
+        roomId: this.roomId,
+        from: this.sync.getReplicaId(),
+        ops: res.ops,
       } satisfies TabMessage)
     }
   }
 
   /** Apply a controlled textarea value change as minimal Fugue CRDT ops. */
   applyText(nextText: string): FugueOp[] {
-    const ops = applyTextDiff(this.doc, nextText)
-    if (ops.length > 0) {
-      const hasDelete = ops.some((o) => o.tag === "delete")
-      const hasInsert = ops.some((o) => o.tag === "insert")
-      // Selection replacements emit delete + insert (2 FugueDoc undo entries);
-      // group them so a single Cmd+Z undoes the whole replacement atomically.
-      this.undoGroupSizes.push(hasDelete && hasInsert ? 2 : 1)
-      this.redoGroupSizes = []
-    }
-    this.emitLocalOps(ops)
-    return ops
+    const res = this.sync.applyLocalText(nextText)
+    this.emitLocalResult(res)
+    return res.ops
   }
 
   /** Local-only collaborative undo (reverts this peer's last edit atomically). */
-  undo(): FugueOp[] {
-    const count = this.undoGroupSizes.pop() ?? 1
-    const allOps: FugueOp[] = []
-    let undoneSteps = 0
-    for (let i = 0; i < count; i++) {
-      const ops = this.doc.undo()
-      if (ops.length === 0) break
-      allOps.push(...ops)
-      undoneSteps += 1
-    }
-    if (undoneSteps > 0) {
-      this.redoGroupSizes.push(undoneSteps)
-    }
-    this.emitLocalOps(allOps)
-    return allOps
+  undo(): { ops: FugueOp[]; caretAnchor: CursorAnchor | null } {
+    const res = this.sync.undo()
+    this.emitLocalResult(res)
+    return { ops: res.ops, caretAnchor: res.caretAnchor }
   }
 
   /** Local-only collaborative redo (reapplies this peer's last undone edit atomically). */
-  redo(): FugueOp[] {
-    const count = this.redoGroupSizes.pop() ?? 1
-    const allOps: FugueOp[] = []
-    let redoneSteps = 0
-    for (let i = 0; i < count; i++) {
-      const ops = this.doc.redo()
-      if (ops.length === 0) break
-      allOps.push(...ops)
-      redoneSteps += 1
-    }
-    if (redoneSteps > 0) {
-      this.undoGroupSizes.push(redoneSteps)
-    }
-    this.emitLocalOps(allOps)
-    return allOps
+  redo(): { ops: FugueOp[]; caretAnchor: CursorAnchor | null } {
+    const res = this.sync.redo()
+    this.emitLocalResult(res)
+    return { ops: res.ops, caretAnchor: res.caretAnchor }
   }
 
   destroy(): void {
     this.closed = true
-    this.unsubDoc()
+    this.unsubSync()
     if (this.handlePageHide && typeof window !== "undefined") {
       window.removeEventListener("pagehide", this.handlePageHide)
       this.handlePageHide = null
