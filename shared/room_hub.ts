@@ -6,6 +6,8 @@ export interface HubAction {
   reply?: ServerMessage
   /** Message to broadcast to all *other* open sockets in the room. */
   broadcast?: ServerMessage
+  /** Newly integrated ops to append as individual SQLite rows. */
+  persistedOps?: FugueOp[]
   /** True when the room's FugueDoc integrated new ops and should be persisted. */
   dirty: boolean
 }
@@ -21,6 +23,14 @@ export class RoomHub {
 
   constructor(savedSnapshot?: string | null) {
     this.doc = savedSnapshot ? FugueDoc.load(savedSnapshot, SERVER_REPLICA_ID) : new FugueDoc(SERVER_REPLICA_ID)
+  }
+
+  static fromOps(ops: FugueOp[]): RoomHub {
+    const hub = new RoomHub()
+    if (ops.length > 0) {
+      hub.doc.applyRemoteOps(ops)
+    }
+    return hub
   }
 
   getDoc(): FugueDoc {
@@ -64,6 +74,7 @@ export class RoomHub {
           from: msg.replicaId,
           ops: toBroadcast,
         },
+        persistedOps: toBroadcast,
         dirty: true,
       }
     }

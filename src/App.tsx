@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { flushSync } from "react-dom"
 import type { CursorAnchor, FugueDoc } from "fugue-lemmascript"
 import { generateRoomId, sanitizeRoomId } from "../shared/protocol"
 import {
@@ -237,8 +238,11 @@ export default function App() {
       onAfterRemoteApply: (_doc: FugueDoc, textChanged: boolean) => {
         if (!textChanged) {
           pendingSelectionRef.current = null
+        } else {
+          // Commit updated text and restore caret synchronously before the next
+          // local keystroke can diff stale textarea DOM text against the new FugueDoc!
+          flushSync(() => setVersion((v) => v + 1))
         }
-        // When textChanged is true, restored synchronously inside useLayoutEffect
       },
       onChange: () => {
         setVersion((v) => v + 1)
@@ -364,9 +368,22 @@ export default function App() {
   const wordDelta = timeline ? formatDelta(wordsTo - wordsFrom) : null
   const charDelta = timeline ? formatDelta(charsTo - charsFrom) : null
   const overTarget = wordTarget !== null && words > wordTarget
+  const noticeMessage = client?.error ?? client?.storageWarning ?? null
 
   return (
     <div className="app-container">
+      {noticeMessage && (
+        <div className="notice-banner" role="alert">
+          <span>{noticeMessage}</span>
+          <button
+            type="button"
+            className="pill-action"
+            onClick={() => client?.clearNotice()}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       <div className="editor-shell">
         {historyOpen ? (
           <div className="diff-view" aria-label="Word-by-word diff between selected revisions">

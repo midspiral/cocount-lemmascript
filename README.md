@@ -5,11 +5,15 @@ An ultra-minimal, distraction-free **collaborative word & character counter** (i
 ## Features
 
 - **Distraction-free writing:** Pure canvas, monospace `<textarea>`, and one quiet serif stats pill (`Words`, `Characters`) — light mode by default with a subtle Light/Dark toggle.
-- **Zero-account live & async collaboration:** Share the `#room-id` URL to edit together live. Each room is backed by a hibernatable Cloudflare Durable Object storing the canonical `FugueDoc`, so collaborators can edit asynchronously even after you close your tab.
-- **Local-first & offline-tolerant:** Persists per room in `localStorage`, syncs immediately across local browser tabs via `BroadcastChannel`, and reconciles offline edits via Dotted Version Vector (`exportDelta` / `applyDelta`) when reconnecting.
-- **Cursor preservation & local undo:** Uses `fugue-lemmascript`'s Dafny-verified tombstone-safe `CursorAnchor`s so your cursor never jumps when a collaborator edits above you, and intercepts `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z` for local-only collaborative undo/redo.
+- **Zero-account live & async collaboration:** Share the `#room-id` URL to edit together live. Each new room gets a 128-bit random slug and is backed by a hibernatable Cloudflare SQLite Durable Object storing ops as individual SQLite rows (avoiding single-key size limits) so collaborators can edit asynchronously even after you close your tab.
+- **Local-first & offline-tolerant:** Persists per room in `localStorage` (warning cleanly if browser storage is full), syncs immediately across local browser tabs via `BroadcastChannel`, and reconciles offline edits via Dotted Version Vector (`exportDelta` / `applyDelta`) when reconnecting.
+- **Cursor preservation & local undo:** Uses `fugue-lemmascript`'s Dafny-verified tombstone-safe `CursorAnchor`s with synchronous `flushSync` DOM updates on remote edits so concurrent typing never drops text or shifts carets, and intercepts `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z` for atomic local-only collaborative undo/redo (including single-press undo of replaced selections).
 - **Word-by-word History Diff Slider (`Diff`):** Replays causal prefixes of `FugueDoc.getOpLog()` through the verified Fugue core, letting you drag any two points (`A` ↔ `B`) to inspect inline word-by-word additions/deletions, live word/character deltas, and optionally restore point `A`.
 - **Optional word target:** Click `Words: N` in the bottom pill to set or clear a word limit (e.g., `250`).
+
+## Verification Scope
+
+Only the core Fugue CRDT tree functions inside [`fugue-lemmascript/src/fugue.ts`](https://github.com/midspiral/fugue-lemmascript) (2,622 Dafny VCs, 0 axioms) are formally proved in Dafny. The stateful `FugueDoc` wrapper (`src/doc.ts`) and this `cocount-lemmascript` application (WebSocket/BroadcastChannel sync, SQLite `CocountRoom`, `RoomHub`, `OpTimeline`, word diff, and React UI) are **not** proved in Dafny — they are verified by unit tests, sync tests, and fuzzing.
 
 ## Local Development
 

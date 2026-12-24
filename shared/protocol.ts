@@ -11,6 +11,7 @@ export type ServerMessage =
   | { type: "sync"; ops: FugueOp[]; state: SyncState; peers: number }
   | { type: "ops"; from: number; ops: FugueOp[] }
   | { type: "peers"; peers: number }
+  | { type: "error"; message: string }
 
 /** Local same-browser BroadcastChannel messages (works offline across tabs) */
 export type TabMessage =

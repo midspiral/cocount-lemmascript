@@ -18,8 +18,10 @@ export interface RoomClientCallbacks {
    * discard any captured cursor anchor so it does not hijack the next local keystroke.
    */
   onAfterRemoteApply?: (doc: FugueDoc, textChanged: boolean) => void
-  /** Fired on any text, peer count, or connection status change. */
+  /** Fired on any text, peer count, error, or connection status change. */
   onChange: () => void
+  /** Fired when the server rejects or fails to persist an edit. */
+  onError?: (message: string) => void
 }
 
 /**
@@ -78,6 +80,8 @@ export class RoomClient {
   readonly doc: FugueDoc
   status: ConnectionStatus = "connecting"
   peers = 1
+  error: string | null = null
+  storageWarning: string | null = null
 
   private callbacks: RoomClientCallbacks
   private ws: WebSocket | null = null
@@ -86,6 +90,8 @@ export class RoomClient {
   private closed = false
   private localTabPeers = new Set<number>()
   private wsPeers = 0
+  private undoGroupSizes: number[] = []
+  private redoGroupSizes: number[] = []
   private unsubDoc: () => void
   private handlePageHide: (() => void) | null = null
 
@@ -115,11 +121,22 @@ export class RoomClient {
   }
 
   private persist(): void {
+    if (typeof localStorage === "undefined") return
     try {
       localStorage.setItem(storageKey(this.roomId), this.doc.save())
+      if (this.storageWarning !== null) {
+        this.storageWarning = null
+      }
     } catch {
-      // Ignore storage quota errors
+      this.storageWarning =
+        "Browser offline storage is full (~5 MB) — edits still sync online, but won't be cached locally."
     }
+  }
+
+  clearNotice(): void {
+    this.error = null
+    this.storageWarning = null
+    this.callbacks.onChange()
   }
 
   private updatePeerCount(): void {
@@ -270,6 +287,10 @@ export class RoomClient {
         this.wsPeers = msg.peers
         this.updatePeerCount()
         this.callbacks.onChange()
+      } else if (msg.type === "error") {
+        this.error = msg.message
+        this.callbacks.onError?.(msg.message)
+        this.callbacks.onChange()
       }
     }
 
@@ -316,22 +337,52 @@ export class RoomClient {
   /** Apply a controlled textarea value change as minimal Fugue CRDT ops. */
   applyText(nextText: string): FugueOp[] {
     const ops = applyTextDiff(this.doc, nextText)
+    if (ops.length > 0) {
+      const hasDelete = ops.some((o) => o.tag === "delete")
+      const hasInsert = ops.some((o) => o.tag === "insert")
+      // Selection replacements emit delete + insert (2 FugueDoc undo entries);
+      // group them so a single Cmd+Z undoes the whole replacement atomically.
+      this.undoGroupSizes.push(hasDelete && hasInsert ? 2 : 1)
+      this.redoGroupSizes = []
+    }
     this.emitLocalOps(ops)
     return ops
   }
 
-  /** Local-only collaborative undo (reverts only this peer's last edit). */
+  /** Local-only collaborative undo (reverts this peer's last edit atomically). */
   undo(): FugueOp[] {
-    const ops = this.doc.undo()
-    this.emitLocalOps(ops)
-    return ops
+    const count = this.undoGroupSizes.pop() ?? 1
+    const allOps: FugueOp[] = []
+    let undoneSteps = 0
+    for (let i = 0; i < count; i++) {
+      const ops = this.doc.undo()
+      if (ops.length === 0) break
+      allOps.push(...ops)
+      undoneSteps += 1
+    }
+    if (undoneSteps > 0) {
+      this.redoGroupSizes.push(undoneSteps)
+    }
+    this.emitLocalOps(allOps)
+    return allOps
   }
 
-  /** Local-only collaborative redo. */
+  /** Local-only collaborative redo (reapplies this peer's last undone edit atomically). */
   redo(): FugueOp[] {
-    const ops = this.doc.redo()
-    this.emitLocalOps(ops)
-    return ops
+    const count = this.redoGroupSizes.pop() ?? 1
+    const allOps: FugueOp[] = []
+    let redoneSteps = 0
+    for (let i = 0; i < count; i++) {
+      const ops = this.doc.redo()
+      if (ops.length === 0) break
+      allOps.push(...ops)
+      redoneSteps += 1
+    }
+    if (redoneSteps > 0) {
+      this.undoGroupSizes.push(redoneSteps)
+    }
+    this.emitLocalOps(allOps)
+    return allOps
   }
 
   destroy(): void {

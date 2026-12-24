@@ -481,3 +481,201 @@ test("RoomClient clears cursor anchor on duplicate ops and drops departed Broadc
     ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = origWS
   }
 })
+
+test("RoomClient undoes and redoes a replaced selection in ONE atomic press", () => {
+  const origBC = globalThis.BroadcastChannel
+  const origWS = globalThis.WebSocket
+  ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = undefined
+  ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = undefined
+
+  try {
+    const client = new RoomClient("undo-replace-room", { onChange: () => {} })
+    client.applyText("hello world")
+    // Replace "world" with "there" in a single textarea change (delete + insert)
+    client.applyText("hello there")
+    assert.equal(client.doc.toString(), "hello there")
+
+    // ONE Cmd+Z must revert straight back to "hello world" (no empty intermediate state!)
+    client.undo()
+    assert.equal(client.doc.toString(), "hello world")
+
+    // ONE Cmd+Shift+Z must reapply straight to "hello there"
+    client.redo()
+    assert.equal(client.doc.toString(), "hello there")
+
+    // Undo twice reaches empty cleanly
+    client.undo()
+    assert.equal(client.doc.toString(), "hello world")
+    client.undo()
+    assert.equal(client.doc.toString(), "")
+    client.destroy()
+  } finally {
+    ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = origBC
+    ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = origWS
+  }
+})
+
+test("RoomHub incremental persistedOps rows reconstruct identical FugueDoc via fromOps", () => {
+  const hub = new RoomHub()
+  const persistedRows: string[] = []
+  const alice = new FugueDoc(701)
+  const bob = new FugueDoc(702)
+
+  const ops1 = applyTextDiff(alice, "First sentence. ")
+  const act1 = hub.handleMessage({ type: "ops", replicaId: alice.replicaId, ops: ops1 }, 2)
+  assert.equal(act1.dirty, true)
+  assert.ok(act1.persistedOps && act1.persistedOps.length === ops1.length)
+  for (const op of act1.persistedOps) persistedRows.push(JSON.stringify(op))
+  bob.applyRemoteOps(ops1)
+
+  const ops2 = applyTextDiff(bob, "First sentence. Second sentence! 🚀")
+  const act2 = hub.handleMessage({ type: "ops", replicaId: bob.replicaId, ops: ops2 }, 2)
+  assert.equal(act2.dirty, true)
+  assert.ok(act2.persistedOps && act2.persistedOps.length === ops2.length)
+  for (const op of act2.persistedOps) persistedRows.push(JSON.stringify(op))
+
+  // Simulate DO restart reading individual SQLite rows
+  const replayed = persistedRows.map((raw) => JSON.parse(raw))
+  const reloadedHub = RoomHub.fromOps(replayed)
+  assert.equal(reloadedHub.getDoc().toString(), "First sentence. Second sentence! 🚀")
+  assert.equal(FugueDoc.treesEqual(hub.getDoc(), reloadedHub.getDoc()), true)
+})
+
+test("two peers typing concurrently at both ends lose zero characters when remote apply flushes DOM synchronously", () => {
+  const channels = new Map<string, Set<MockBC>>()
+  class MockBC {
+    name: string
+    onmessage: ((ev: MessageEvent) => void) | null = null
+    private closed = false
+    constructor(name: string) {
+      this.name = name
+      let set = channels.get(name)
+      if (!set) {
+        set = new Set()
+        channels.set(name, set)
+      }
+      set.add(this)
+    }
+    postMessage(data: unknown) {
+      if (this.closed) return
+      for (const peer of channels.get(this.name) ?? []) {
+        if (peer !== this && !peer.closed && peer.onmessage) {
+          peer.onmessage({ data } as MessageEvent)
+        }
+      }
+    }
+    close() {
+      this.closed = true
+      channels.get(this.name)?.delete(this)
+    }
+  }
+
+  const origBC = globalThis.BroadcastChannel
+  const origWS = globalThis.WebSocket
+  ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = MockBC
+  ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = undefined
+
+  try {
+    // Track each simulated textarea's DOM value + caret (updated synchronously in onAfterRemoteApply, matching flushSync!)
+    let domA = ""
+    let caretA = 0
+    let pendingAnchorA: ReturnType<FugueDoc["createAnchor"]> | null = null
+
+    let domB = ""
+    let caretB = 0
+    let pendingAnchorB: ReturnType<FugueDoc["createAnchor"]> | null = null
+
+    const clientA = new RoomClient("concurrent-typing-room", {
+      onBeforeRemoteApply: (doc) => {
+        pendingAnchorA = doc.createAnchor(doc.utf16ToOffset(caretA), "right")
+      },
+      onAfterRemoteApply: (doc, textChanged) => {
+        if (textChanged) {
+          domA = doc.toString()
+          if (pendingAnchorA) {
+            caretA = doc.offsetToUtf16(doc.resolveAnchor(pendingAnchorA))
+          }
+        }
+        pendingAnchorA = null
+      },
+      onChange: () => {},
+    })
+
+    const clientB = new RoomClient("concurrent-typing-room", {
+      onBeforeRemoteApply: (doc) => {
+        pendingAnchorB = doc.createAnchor(doc.utf16ToOffset(caretB), "right")
+      },
+      onAfterRemoteApply: (doc, textChanged) => {
+        if (textChanged) {
+          domB = doc.toString()
+          if (pendingAnchorB) {
+            caretB = doc.offsetToUtf16(doc.resolveAnchor(pendingAnchorB))
+          }
+        }
+        pendingAnchorB = null
+      },
+      onChange: () => {},
+    })
+
+    // Seed initial 500-char document
+    const seed = "base ".repeat(100)
+    clientA.applyText(seed)
+    domA = clientA.doc.toString()
+    caretA = 0 // Alice types at the start
+    caretB = domB.length // Bob types at the end
+
+    // Interleave 100 keystrokes from Alice at start and 100 keystrokes from Bob at end
+    for (let i = 0; i < 100; i++) {
+      const chA = "A"
+      domA = domA.slice(0, caretA) + chA + domA.slice(caretA)
+      caretA += 1
+      clientA.applyText(domA)
+
+      const chB = "B"
+      domB = domB.slice(0, caretB) + chB + domB.slice(caretB)
+      caretB += 1
+      clientB.applyText(domB)
+    }
+
+    assert.equal(clientA.doc.toString(), clientB.doc.toString())
+    assert.equal(domA, clientA.doc.toString())
+    assert.equal(domB, clientB.doc.toString())
+    assert.equal(clientA.doc.toString().length, seed.length + 200)
+    assert.equal(clientA.doc.toString().startsWith("A".repeat(100)), true)
+    assert.equal(clientA.doc.toString().endsWith("B".repeat(100)), true)
+
+    clientA.destroy()
+    clientB.destroy()
+  } finally {
+    ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = origBC
+    ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = origWS
+  }
+})
+
+test("RoomClient surfaces localStorage quota errors cleanly instead of failing silently", () => {
+  const origBC = globalThis.BroadcastChannel
+  const origWS = globalThis.WebSocket
+  const origLS = globalThis.localStorage
+  ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = undefined
+  ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = undefined
+  ;(globalThis as unknown as { localStorage: unknown }).localStorage = {
+    getItem: () => null,
+    setItem: () => {
+      throw new Error("QuotaExceededError")
+    },
+    removeItem: () => {},
+  }
+
+  try {
+    const client = new RoomClient("quota-room", { onChange: () => {} })
+    client.applyText("hello")
+    assert.ok(client.storageWarning && client.storageWarning.includes("storage"))
+    client.clearNotice()
+    assert.equal(client.storageWarning, null)
+    client.destroy()
+  } finally {
+    ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = origBC
+    ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = origWS
+    ;(globalThis as unknown as { localStorage: unknown }).localStorage = origLS
+  }
+})
