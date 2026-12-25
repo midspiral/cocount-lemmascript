@@ -709,4 +709,40 @@ test("Wave 2: CoCount KV migration propagates SQLite write failures, retries cle
     assert.equal(batches.length, 0)
     assert.equal(kv.get(LEGACY_KV_KEY), "{not valid json")
   }
+
+  // 5. Wave 2 follow-up: conflicting insert with same ID in SQLite vs KV MUST reject and keep BOTH intact!
+  {
+    const { storage, kv, batches } = makeStorageDouble()
+    const legacy = new FugueDoc(77)
+    legacy.insert(0, "A")
+    const legacySaved = legacy.save()
+    kv.set(LEGACY_KV_KEY, legacySaved)
+    const conflicting = JSON.stringify(new FugueDoc(77).insert(0, "X"))
+    batches.push(conflicting)
+
+    await assert.rejects(
+      () => loadAndMigrateCocountRoom("migrate-conflict-room", storage),
+      /conflicts with stored operations/,
+    )
+    assert.equal(kv.get(LEGACY_KV_KEY), legacySaved)
+    assert.deepEqual(batches, [conflicting])
+  }
+
+  // 6. Wave 2 follow-up: malformed legacy op (e.g. multi-char value "AB") MUST reject before writing SQLite!
+  {
+    const { storage, kv, batches } = makeStorageDouble()
+    const legacy = new FugueDoc(77)
+    legacy.insert(0, "A")
+    const parsed = JSON.parse(legacy.save()) as { ops: Array<{ value?: string }> }
+    parsed.ops[0].value = "AB"
+    const malformed = JSON.stringify(parsed)
+    kv.set(LEGACY_KV_KEY, malformed)
+
+    await assert.rejects(
+      () => loadAndMigrateCocountRoom("migrate-malformed-op-room", storage),
+      /Corrupt operation in legacy KV snapshot/,
+    )
+    assert.equal(kv.get(LEGACY_KV_KEY), malformed)
+    assert.equal(batches.length, 0)
+  }
 })

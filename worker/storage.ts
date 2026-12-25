@@ -112,7 +112,12 @@ export async function loadAndMigrateCocountRoom(
         `Legacy KV snapshot has ${legacyDoc.pendingCount} unresolved pending operation(s)`,
       )
     }
-    const opLog = legacyDoc.getOpLog()
+    // The migrated log must pass the same validation on the next SQLite load.
+    const opLog = parseFugueOps(legacyDoc.getOpLog(), {
+      maxOps: 500_000,
+      allowLegacySurrogate: true,
+    })
+    if (!opLog) throw new Error("Corrupt operation in legacy KV snapshot")
     let opsToWrite: FugueOp[] = []
     if (batches.length === 0) {
       opsToWrite = opLog
@@ -122,7 +127,10 @@ export async function loadAndMigrateCocountRoom(
         roomId,
         ...COCOUNT_ROOM_OPTIONS,
       })
-      opsToWrite = legacyDoc.exportDelta(existingRoom.getDoc().getSyncState())
+      // Check the contents of shared insert IDs before discarding the KV copy.
+      const checked = existingRoom.getDoc().applyBatchChecked(opLog)
+      if (!checked.ok) throw new Error("Legacy KV snapshot conflicts with stored operations")
+      opsToWrite = checked.applied
     }
 
     const candidateBatches = opsToWrite.length > 0 ? [...batches, opsToWrite] : batches
