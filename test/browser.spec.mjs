@@ -839,6 +839,188 @@ try {
     await ctxB.close()
     console.log("ok   browser test 10: native browser Undo after select-all preserved Bob's deletion -> 'ac'")
   }
+
+  // ── Test 11 (Wave 1.2 #1a): Parent P arrives after 257 dependent BC keystrokes -> ALL 257 survive! ──
+  {
+    const roomId = "browser-defer-257"
+    const ctxC = await browser.newContext()
+    const pageC = await ctxC.newPage()
+    const sharedCtx = await browser.newContext()
+    const tabA = await sharedCtx.newPage()
+    const tabB = await sharedCtx.newPage()
+
+    let holdTabAOps = false
+    let holdTabBIncoming = false
+    const heldForTabB = []
+
+    await tabA.routeWebSocket(new RegExp(`/api/room/${roomId}/ws`), (ws) => {
+      const upstream = ws.connectToServer()
+      ws.onMessage((msg) => {
+        try {
+          const parsed = JSON.parse(String(msg))
+          if (holdTabAOps && parsed.type === "ops") return
+        } catch {
+          // ignore
+        }
+        upstream.send(msg)
+      })
+      upstream.onMessage((msg) => ws.send(msg))
+    })
+
+    await tabB.routeWebSocket(new RegExp(`/api/room/${roomId}/ws`), (ws) => {
+      const upstream = ws.connectToServer()
+      ws.onMessage((msg) => upstream.send(msg))
+      upstream.onMessage((msg) => {
+        try {
+          const parsed = JSON.parse(String(msg))
+          if (holdTabBIncoming && parsed.type === "ops") {
+            heldForTabB.push(() => ws.send(msg))
+            return
+          }
+        } catch {
+          // ignore
+        }
+        ws.send(msg)
+      })
+    })
+
+    await pageC.goto(`${baseUrl}/#${roomId}`)
+    await tabA.goto(`${baseUrl}/#${roomId}`)
+    await tabB.goto(`${baseUrl}/#${roomId}`)
+    await pageC.waitForFunction(() => document.body.innerText.includes("3 peers"))
+    await tabA.waitForFunction(() => document.querySelector(".dot.online") !== null)
+    await tabB.waitForFunction(() => document.querySelector(".dot.online") !== null)
+
+    // Hold P from reaching Tab B over WS
+    holdTabBIncoming = true
+    const taC = pageC.locator("textarea")
+    const taA = tabA.locator("textarea")
+    const taB = tabB.locator("textarea")
+    await taC.focus()
+    await pageC.keyboard.type("P")
+    await tabA.waitForFunction(() => document.querySelector("textarea")?.value === "P")
+    assert.equal(await taB.inputValue(), "")
+
+    // Hold Tab A's upstream WS ops while Tab A types 257 individual dependent keystrokes!
+    holdTabAOps = true
+    const payload = Array.from({ length: 257 }, (_, i) => String.fromCharCode(97 + (i % 26))).join("")
+    await taA.focus()
+    await tabA.evaluate(() => document.querySelector("textarea").setSelectionRange(1, 1))
+    await tabA.keyboard.type(payload)
+    assert.equal(await taA.inputValue(), "P" + payload)
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(await taB.inputValue(), "")
+    await tabA.close()
+
+    // Now release P to Tab B -> all 257 deferred keystrokes MUST drain and reach the server!
+    holdTabBIncoming = false
+    for (const deliver of heldForTabB.splice(0)) deliver()
+    const expected = "P" + payload
+    await tabB.waitForFunction(
+      (exp) => document.querySelector("textarea")?.value === exp,
+      expected,
+      { timeout: 10_000 },
+    )
+    await pageC.waitForFunction(
+      (exp) => document.querySelector("textarea")?.value === exp,
+      expected,
+      { timeout: 10_000 },
+    )
+    assert.equal(server.getRoom(roomId).getText(), expected)
+
+    await ctxC.close()
+    await sharedCtx.close()
+    console.log("ok   browser test 11: all 257 deferred BC keystrokes survived once parent P arrived")
+  }
+
+  // ── Test 12 (Wave 1.2 #1b): Receiving tab disconnects & reloads BEFORE parent P arrives -> replacement survives! ──
+  {
+    const roomId = "browser-defer-reload"
+    const ctxC = await browser.newContext()
+    const pageC = await ctxC.newPage()
+    const sharedCtx = await browser.newContext()
+    const tabA = await sharedCtx.newPage()
+    const tabB = await sharedCtx.newPage()
+
+    let holdTabAOps = false
+    let holdTabBIncoming = false
+
+    await tabA.routeWebSocket(new RegExp(`/api/room/${roomId}/ws`), (ws) => {
+      const upstream = ws.connectToServer()
+      ws.onMessage((msg) => {
+        try {
+          const parsed = JSON.parse(String(msg))
+          if (holdTabAOps && parsed.type === "ops") return
+        } catch {
+          // ignore
+        }
+        upstream.send(msg)
+      })
+      upstream.onMessage((msg) => ws.send(msg))
+    })
+
+    await tabB.routeWebSocket(new RegExp(`/api/room/${roomId}/ws`), (ws) => {
+      const upstream = ws.connectToServer()
+      ws.onMessage((msg) => upstream.send(msg))
+      upstream.onMessage((msg) => {
+        try {
+          const parsed = JSON.parse(String(msg))
+          if (holdTabBIncoming && parsed.type === "ops") return
+        } catch {
+          // ignore
+        }
+        ws.send(msg)
+      })
+    })
+
+    await pageC.goto(`${baseUrl}/#${roomId}`)
+    await tabA.goto(`${baseUrl}/#${roomId}`)
+    await tabB.goto(`${baseUrl}/#${roomId}`)
+    await pageC.waitForFunction(() => document.body.innerText.includes("3 peers"))
+    await tabA.waitForFunction(() => document.querySelector(".dot.online") !== null)
+    await tabB.waitForFunction(() => document.querySelector(".dot.online") !== null)
+
+    const taC = pageC.locator("textarea")
+    const taA = tabA.locator("textarea")
+    const taB = tabB.locator("textarea")
+    await taC.focus()
+    await pageC.keyboard.type("X")
+    await tabA.waitForFunction(() => document.querySelector("textarea")?.value === "X")
+    await tabB.waitForFunction(() => document.querySelector("textarea")?.value === "X")
+
+    // Hold P from reaching Tab B over WS
+    holdTabBIncoming = true
+    await taC.focus()
+    await pageC.evaluate(() => document.querySelector("textarea").setSelectionRange(0, 0))
+    await pageC.keyboard.type("P")
+    await tabA.waitForFunction(() => document.querySelector("textarea")?.value === "PX")
+    assert.equal(await taB.inputValue(), "X")
+
+    // Tab A replaces X -> A while upstream WS is held -> broadcasts to Tab B -> closes!
+    holdTabAOps = true
+    await taA.focus()
+    await tabA.evaluate(() => document.querySelector("textarea").setSelectionRange(1, 2))
+    await tabA.keyboard.type("A")
+    assert.equal(await taA.inputValue(), "PA")
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(await taB.inputValue(), "X")
+    await tabA.close()
+
+    // Tab B disconnects and RELOADS before P ever reached the old Tab B!
+    holdTabBIncoming = false
+    await tabB.reload()
+    await tabB.waitForFunction(() => document.querySelector("textarea")?.value === "PA", undefined, {
+      timeout: 10_000,
+    })
+    await pageC.waitForFunction(() => document.querySelector("textarea")?.value === "PA", undefined, {
+      timeout: 10_000,
+    })
+    assert.equal(server.getRoom(roomId).getText(), "PA")
+
+    await ctxC.close()
+    await sharedCtx.close()
+    console.log("ok   browser test 12: deferred peer replacement survived disconnect + reload before parent arrived -> 'PA'")
+  }
 } finally {
   await browser.close()
   await new Promise((res) => server.wss.close(res))
