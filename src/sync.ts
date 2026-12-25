@@ -192,18 +192,9 @@ export class RoomClient {
 
   private applyBroadcastOps(ops: FugueOp[]): void {
     if (ops.length === 0) return
-    this.applyRemoteWithHooks(() => {
-      if (this.sync.isConnected()) {
-        return this.sync.onRemoteOps(ops).applied > 0
-      }
-      // Offline same-browser BroadcastChannel sync: integrate directly into the room's FugueDoc
-      // so both tabs converge offline and upload the merged DVV delta on next `welcome`.
-      const res = this.doc.applyRemoteOps(ops)
-      if (res.applied > 0) {
-        this.persist()
-      }
-      return res.applied > 0
-    })
+    this.applyRemoteWithHooks(
+      () => this.sync.applyLocalPeerOps(this.roomId, ops).applied > 0,
+    )
   }
 
   private sendTabBye(): void {
