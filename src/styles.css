@@ -367,7 +367,8 @@ body,
   background: var(--dot-online);
 }
 
-.dot.connecting {
+.dot.connecting,
+.dot.syncing {
   background: var(--dot-connecting);
 }
 

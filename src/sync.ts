@@ -1,6 +1,7 @@
 import {
   FugueDoc,
   SyncClient,
+  coalesceNextWireBatch,
   parseFugueOps,
   parseSyncState,
   type CursorAnchor,
@@ -18,6 +19,7 @@ import {
 } from "../shared/protocol.js"
 
 export type ConnectionStatus = "connecting" | "online" | "offline"
+export type DisplayConnectionStatus = "connecting" | "syncing" | "online" | "offline"
 
 export interface RoomClientCallbacks {
   /** Fired right BEFORE remote ops are integrated (ideal for capturing CursorAnchors). */
@@ -33,10 +35,13 @@ export interface RoomClientCallbacks {
   onChange: () => void
   /** Fired when the server rejects or fails to persist an edit. */
   onError?: (message: string) => void
+  /** Optional ack/handshake timeout in ms (defaults to 12,000 ms). */
+  ackTimeoutMs?: number
 }
 
 const INITIAL_RECONNECT_DELAY_MS = 500
 const MAX_RECONNECT_DELAY_MS = 15_000
+const DEFAULT_ACK_TIMEOUT_MS = 12_000
 
 function storageKey(roomId: string): string {
   return `cocount:v1:room:${roomId}`
@@ -87,6 +92,8 @@ export class RoomClient {
   private deferredRejects: SyncRejectedMessage[] = []
   private outboundChunks: FugueOp[][] = []
   private chunkInFlight = false
+  private ackTimer: ReturnType<typeof setTimeout> | null = null
+  private readonly ackTimeoutMs: number
   private storageWarningDismissed = false
   private localTabPeers = new Set<number>()
   private wsPeers = 0
@@ -96,6 +103,7 @@ export class RoomClient {
   constructor(roomId: string, callbacks: RoomClientCallbacks) {
     this.roomId = roomId
     this.callbacks = callbacks
+    this.ackTimeoutMs = callbacks.ackTimeoutMs ?? DEFAULT_ACK_TIMEOUT_MS
     this.sync = loadSyncClientForRoom(roomId)
 
     this.unsubSync = this.sync.subscribe(() => {
@@ -113,6 +121,15 @@ export class RoomClient {
 
   get rejectedRecoveryText(): string {
     return this.sync.getRejectedRecoveryText()
+  }
+
+  get hasUnsynced(): boolean {
+    return this.sync.hasUnsyncedOps() || this.chunkInFlight || this.outboundChunks.length > 0
+  }
+
+  get displayStatus(): DisplayConnectionStatus {
+    if (this.status === "online" && this.hasUnsynced) return "syncing"
+    return this.status
   }
 
   private persist(): void {
@@ -198,6 +215,28 @@ export class RoomClient {
     }
   }
 
+  private clearAckTimeout(): void {
+    if (this.ackTimer !== null) {
+      clearTimeout(this.ackTimer)
+      this.ackTimer = null
+    }
+  }
+
+  private startAckTimeout(ws: WebSocket): void {
+    this.clearAckTimeout()
+    if (this.closed || this.ackTimeoutMs <= 0) return
+    this.ackTimer = setTimeout(() => {
+      this.ackTimer = null
+      if (this.closed || this.ws !== ws) return
+      // Silently dead/half-open link: close so onclose transitions offline & reconnects
+      try {
+        ws.close()
+      } catch {
+        // ignore
+      }
+    }, this.ackTimeoutMs)
+  }
+
   private enqueueOutboundChunks(chunks: FugueOp[][]): void {
     if (chunks.length === 0) return
     for (const chunk of chunks) {
@@ -209,12 +248,16 @@ export class RoomClient {
   private pumpOutboundChunks(): void {
     if (this.chunkInFlight || this.outboundChunks.length === 0) return
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return
-    const next = this.outboundChunks.shift()!
+    const maxOps = Math.min(1_000, this.sync.getServerMaxOpsPerMessage() ?? 1_000)
+    const next = coalesceNextWireBatch(this.outboundChunks, maxOps)
+    if (!next) return
     this.chunkInFlight = true
     this.sendWs({ type: "ops", ops: next })
+    this.startAckTimeout(this.ws)
   }
 
   private resetOutboundChunks(): void {
+    this.clearAckTimeout()
     this.outboundChunks = []
     this.chunkInFlight = false
   }
@@ -385,6 +428,9 @@ export class RoomClient {
       this.error = `Edit rejected by server (${res.reason}).`
       this.callbacks.onError?.(this.error)
       this.sendWs(res.resyncHello)
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.startAckTimeout(this.ws)
+      }
       this.callbacks.onChange()
     }
   }
@@ -409,6 +455,7 @@ export class RoomClient {
         return
       }
       this.sendWs(this.sync.createHelloMessage())
+      this.startAckTimeout(ws)
     }
 
     ws.onmessage = (ev) => {
@@ -450,18 +497,20 @@ export class RoomClient {
           this.applyServerOps(msg.ops)
         }
       } else if (msg.type === "ack") {
+        this.clearAckTimeout()
         this.chunkInFlight = false
         const ackRes = this.sync.onAck(msg.keys)
         if (ackRes.needsResync) {
           this.resetOutboundChunks()
           this.sendWs(this.sync.createHelloMessage())
+          this.startAckTimeout(ws)
         } else {
           this.reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS
           if (this.error !== null) {
             this.error = null
-            this.callbacks.onChange()
           }
           this.pumpOutboundChunks()
+          this.callbacks.onChange()
         }
       } else if (msg.type === "rejected") {
         if (this.composing) {
@@ -563,6 +612,7 @@ export class RoomClient {
       this.handlePageHide = null
     }
     this.sendTabBye()
+    this.clearAckTimeout()
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null

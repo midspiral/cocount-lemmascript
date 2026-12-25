@@ -12,6 +12,16 @@ import { RoomClient } from "./sync"
 
 type Theme = "light" | "dark"
 
+function resolveRoomIdFromLocation(): string | null {
+  const hash = window.location.hash.replace(/^#/, "").trim()
+  if (hash) return sanitizeRoomId(hash)
+  const path = window.location.pathname.replace(/^\/+|\/+$/g, "")
+  if (path && !path.startsWith("api/")) {
+    return sanitizeRoomId(path)
+  }
+  return null
+}
+
 function resolveInitialRoomId(): string {
   const hash = window.location.hash.replace(/^#/, "").trim()
   if (hash) {
@@ -217,17 +227,20 @@ export default function App() {
     }
   }, [theme])
 
-  // Keep roomId in sync when the user navigates via URL hash
+  // Keep roomId in sync when the user navigates via URL hash or browser Back/Forward
   useEffect(() => {
-    const onHash = () => {
-      const hash = window.location.hash.replace(/^#/, "").trim()
-      if (hash) {
-        const clean = sanitizeRoomId(hash)
-        setRoomId((prev) => (prev === clean ? prev : clean))
+    const onLocationChange = () => {
+      const next = resolveRoomIdFromLocation()
+      if (next) {
+        setRoomId((prev) => (prev === next ? prev : next))
       }
     }
-    window.addEventListener("hashchange", onHash)
-    return () => window.removeEventListener("hashchange", onHash)
+    window.addEventListener("hashchange", onLocationChange)
+    window.addEventListener("popstate", onLocationChange)
+    return () => {
+      window.removeEventListener("hashchange", onLocationChange)
+      window.removeEventListener("popstate", onLocationChange)
+    }
   }, [])
 
   // Connect RoomClient for the active room
@@ -239,8 +252,12 @@ export default function App() {
           pendingSelectionRef.current = null
           return
         }
+        const hasSelection = el.selectionStart !== el.selectionEnd
         pendingSelectionRef.current = {
-          start: doc.createAnchor(doc.utf16ToOffset(el.selectionStart), "right"),
+          start: doc.createAnchor(
+            doc.utf16ToOffset(el.selectionStart),
+            hasSelection ? "left" : "right",
+          ),
           end: doc.createAnchor(doc.utf16ToOffset(el.selectionEnd), "right"),
         }
       },
@@ -401,6 +418,7 @@ export default function App() {
   const overTarget = wordTarget !== null && words > wordTarget
   const recoveryText = client?.rejectedRecoveryText ?? ""
   const noticeMessage = client?.error ?? client?.storageWarning ?? null
+  const displayStatus = client?.displayStatus ?? "connecting"
 
   return (
     <div className="app-container">
@@ -448,6 +466,7 @@ export default function App() {
           </div>
         ) : (
           <textarea
+            key={roomId}
             ref={textareaRef}
             className="textarea"
             rows={8}
@@ -673,11 +692,13 @@ export default function App() {
 
         <span className="pill-divider" aria-hidden="true" />
 
-        <span className="peer-status" title={`Room #${roomId} (${client?.status ?? "connecting"})`}>
-          <span className={`dot ${client?.status ?? "connecting"}`} />
-          {client?.status === "offline"
+        <span className="peer-status" title={`Room #${roomId} (${displayStatus})`}>
+          <span className={`dot ${displayStatus}`} />
+          {displayStatus === "offline"
             ? "offline"
-            : `${client?.peers ?? 1} ${(client?.peers ?? 1) === 1 ? "peer" : "peers"}`}
+            : displayStatus === "syncing"
+              ? "syncing"
+              : `${client?.peers ?? 1} ${(client?.peers ?? 1) === 1 ? "peer" : "peers"}`}
         </span>
 
         <button type="button" className="pill-action" onClick={handleCopyLink}>

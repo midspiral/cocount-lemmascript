@@ -1070,6 +1070,140 @@ try {
     await ctxB.close()
     console.log("ok   browser test 13: collaborative Redo preserved Bob's deletion of 'b' -> 'a'")
   }
+
+  // ── Test 14 (Batch B #6): Non-empty selection does NOT grow over a peer's insert before it ──
+  {
+    const roomId = "browser-selection-bias"
+    const ctxA = await browser.newContext()
+    const ctxB = await browser.newContext()
+    const pageA = await ctxA.newPage()
+    const pageB = await ctxB.newPage()
+
+    await pageA.goto(`${baseUrl}/#${roomId}`)
+    await pageB.goto(`${baseUrl}/#${roomId}`)
+    await pageA.waitForFunction(() => document.body.innerText.includes("2 peers"))
+
+    const taA = pageA.locator("textarea")
+    const taB = pageB.locator("textarea")
+    await taA.focus()
+    await pageA.keyboard.insertText("hello world")
+    await pageB.waitForFunction(() => document.querySelector("textarea")?.value === "hello world")
+
+    // Alice selects "world" [6, 11]
+    await taA.focus()
+    await pageA.evaluate(() => document.querySelector("textarea").setSelectionRange(6, 11))
+
+    // Bob inserts "big " right before "world" (index 6) -> "hello big world"
+    await taB.focus()
+    await pageB.evaluate(() => document.querySelector("textarea").setSelectionRange(6, 6))
+    await pageB.keyboard.insertText("big ")
+    await pageA.waitForFunction(() => document.querySelector("textarea")?.value === "hello big world")
+
+    // Alice's selection MUST still cover ONLY "world" [10, 15], NOT "big world"!
+    const sel = await pageA.evaluate(() => {
+      const el = document.querySelector("textarea")
+      return {
+        start: el.selectionStart,
+        end: el.selectionEnd,
+        selected: el.value.slice(el.selectionStart, el.selectionEnd),
+      }
+    })
+    assert.equal(sel.selected, "world", `Selection expanded over peer's insert: ${JSON.stringify(sel)}`)
+
+    // Typing "earth" replaces ONLY "world" -> "hello big earth"
+    await pageA.keyboard.insertText("earth")
+    await pageB.waitForFunction(() => document.querySelector("textarea")?.value === "hello big earth")
+    assert.equal(await taA.inputValue(), "hello big earth")
+
+    await ctxA.close()
+    await ctxB.close()
+    console.log("ok   browser test 14: non-empty selection stayed on 'world' when peer inserted 'big ' before it")
+  }
+
+  // ── Test 15 (Batch B #4 & #5): Queued typing coalesces under latency & shows 'syncing' until acked ──
+  {
+    const roomId = "browser-coalesce-syncing"
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+
+    let opsMsgCount = 0
+    await page.routeWebSocket(new RegExp(`/api/room/${roomId}/ws`), (ws) => {
+      const upstream = ws.connectToServer()
+      ws.onMessage((msg) => {
+        try {
+          const parsed = JSON.parse(String(msg))
+          if (parsed.type === "ops") {
+            opsMsgCount += 1
+            setTimeout(() => upstream.send(msg), 120)
+            return
+          }
+        } catch {
+          // ignore
+        }
+        upstream.send(msg)
+      })
+      upstream.onMessage((msg) => ws.send(msg))
+    })
+
+    await page.goto(`${baseUrl}/#${roomId}`)
+    await page.waitForFunction(() => document.querySelector(".dot.online") !== null)
+
+    const ta = page.locator("textarea")
+    await ta.focus()
+    await page.keyboard.type("a".repeat(30), { delay: 5 })
+
+    // While unacked under 120ms latency, status MUST show "syncing" (NOT "online"!)
+    const sawSyncing = await page.evaluate(() => document.querySelector(".dot.syncing") !== null)
+    assert.equal(sawSyncing, true, "Must show syncing status while edits are unacked")
+
+    // Wait for all 30 chars to settle back to online
+    await page.waitForFunction(
+      () => document.querySelector(".dot.online") !== null,
+      undefined,
+      { timeout: 5_000 },
+    )
+    assert.equal(server.getRoom(roomId).getText(), "a".repeat(30))
+    assert.ok(
+      opsMsgCount <= 8,
+      `Expected coalesced ops messages (<= 8 for 30 rapid keystrokes), sent ${opsMsgCount}`,
+    )
+
+    await ctx.close()
+    console.log(`ok   browser test 15: 30 rapid keystrokes coalesced into ${opsMsgCount} msgs & showed 'syncing' until acked`)
+  }
+
+  // ── Test 16 (Batch B Back button): /myroom -> New -> Back restores /myroom editor state ──
+  {
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+
+    await page.goto(`${baseUrl}/myroom-back-test`)
+    await page.waitForFunction(() => document.querySelector(".dot.online") !== null)
+    const ta = page.locator("textarea")
+    await ta.focus()
+    await page.keyboard.insertText("ROOM_ONE")
+    await page.waitForFunction(() => document.querySelector(".dot.online") !== null)
+
+    // Click New -> navigates to #fresh
+    await page.getByRole("button", { name: "New" }).click()
+    await page.waitForFunction(() => document.querySelector("textarea")?.value === "")
+    await page.waitForFunction(() => document.querySelector(".dot.online") !== null)
+    await page.locator("textarea").focus()
+    await page.keyboard.insertText("ROOM_TWO")
+    await page.waitForFunction(() => document.querySelector(".dot.online") !== null)
+
+    // Press browser Back -> URL returns to /myroom-back-test AND editor MUST show ROOM_ONE!
+    await page.goBack()
+    await page.waitForFunction(
+      () => document.querySelector("textarea")?.value === "ROOM_ONE",
+      undefined,
+      { timeout: 5_000 },
+    )
+    assert.ok(page.url().endsWith("/myroom-back-test"))
+
+    await ctx.close()
+    console.log("ok   browser test 16: browser Back from New (#fresh) to /myroom-back-test switched editor back to ROOM_ONE")
+  }
 } finally {
   await browser.close()
   await new Promise((res) => server.wss.close(res))

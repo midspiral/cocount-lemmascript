@@ -746,3 +746,104 @@ test("Wave 2: CoCount KV migration propagates SQLite write failures, retries cle
     assert.equal(batches.length, 0)
   }
 })
+
+test("Batch B: RoomClient coalesces queued keystrokes, reports syncing while unacked, and closes hung sockets on ack timeout", async () => {
+  const origBC = globalThis.BroadcastChannel
+  const origWS = globalThis.WebSocket
+  const origLS = globalThis.localStorage
+  const origWindow = (globalThis as unknown as { window?: unknown }).window
+
+  const sentFrames: Array<{ wsIndex: number; msg: Record<string, unknown> }> = []
+  const sockets: MockWs[] = []
+  class MockWs {
+    static OPEN = 1
+    static CLOSED = 3
+    readyState = 1
+    wsIndex: number
+    onopen: (() => void) | null = null
+    onmessage: ((ev: { data: string }) => void) | null = null
+    onclose: (() => void) | null = null
+    onerror: (() => void) | null = null
+    constructor(_url: string) {
+      this.wsIndex = sockets.length
+      sockets.push(this)
+      queueMicrotask(() => this.onopen?.())
+    }
+    send(raw: string) {
+      sentFrames.push({ wsIndex: this.wsIndex, msg: JSON.parse(raw) as Record<string, unknown> })
+    }
+    close() {
+      if (this.readyState === 3) return
+      this.readyState = 3
+      this.onclose?.()
+    }
+  }
+
+  ;(globalThis as unknown as { BroadcastChannel: undefined }).BroadcastChannel = undefined
+  ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = MockWs
+  ;(globalThis as unknown as { localStorage: undefined }).localStorage = undefined
+  ;(globalThis as unknown as { window: unknown }).window = {
+    location: { protocol: "http:", host: "localhost" },
+    setTimeout,
+    clearTimeout,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }
+
+  try {
+    const client = new RoomClient("coalesce-ack-room", {
+      onChange: () => {},
+      ackTimeoutMs: 60,
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(sockets.length, 1)
+
+    // Complete handshake
+    const room = new SyncRoom({ roomId: "coalesce-ack-room" })
+    room.connect("s1")
+    const hello = sentFrames.find((f) => f.msg.type === "hello")
+    assert.ok(hello)
+    const hRes = room.handleHello("s1", hello.msg)
+    assert.equal(hRes.ok, true)
+    if (hRes.ok) {
+      sockets[0].onmessage?.({ data: JSON.stringify(hRes.welcome) })
+    }
+    assert.equal(client.displayStatus, "online")
+
+    // Type 20 single chars rapidly BEFORE any ack arrives -> 1st op sent immediately, remaining 19 queued
+    for (let i = 0; i < 20; i++) {
+      const prev = client.doc.toString()
+      client.applyTextEdit(prev + "x", {
+        prevSelectionStart: prev.length,
+        prevSelectionEnd: prev.length,
+        nextSelectionStart: prev.length + 1,
+        nextSelectionEnd: prev.length + 1,
+      })
+    }
+    assert.equal(client.displayStatus, "syncing", "unacked edits MUST report syncing, not online")
+    const opsFramesBeforeAck = sentFrames.filter((f) => f.wsIndex === 0 && f.msg.type === "ops")
+    assert.equal(opsFramesBeforeAck.length, 1)
+
+    // Ack the 1st op -> remaining 19 MUST coalesce into ONE single ops message!
+    const r1 = room.handleOps("s1", opsFramesBeforeAck[0].msg.ops)
+    assert.equal(r1.ok, true)
+    if (r1.ok) sockets[0].onmessage?.({ data: JSON.stringify(r1.ack) })
+
+    const opsFramesAfterAck = sentFrames.filter((f) => f.wsIndex === 0 && f.msg.type === "ops")
+    assert.equal(opsFramesAfterAck.length, 2, "remaining 19 queued keystrokes must coalesce into 1 batch")
+    assert.equal((opsFramesAfterAck[1].msg.ops as unknown[]).length, 19)
+    assert.equal(client.displayStatus, "syncing")
+
+    // Do NOT ack batch #2 -> ack timeout (60ms) MUST close the hung socket!
+    await new Promise((r) => setTimeout(r, 95))
+    assert.equal(sockets[0].readyState, MockWs.CLOSED, "hung socket must close after ack timeout")
+    assert.equal(client.displayStatus, "offline")
+
+    client.destroy()
+  } finally {
+    ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = origBC
+    ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = origWS
+    ;(globalThis as unknown as { localStorage: unknown }).localStorage = origLS
+    ;(globalThis as unknown as { window: unknown }).window = origWindow
+  }
+})
