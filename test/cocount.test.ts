@@ -847,3 +847,29 @@ test("Batch B: RoomClient coalesces queued keystrokes, reports syncing while una
     ;(globalThis as unknown as { window: unknown }).window = origWindow
   }
 })
+
+test("Batch C: OpTimeline builds and renders 40,000-character history smoothly without O(N^2) stall", () => {
+  const doc = new FugueDoc(1)
+  const chunk = "word ".repeat(1_000) // 5,000 chars
+  for (let i = 0; i < 8; i++) {
+    doc.insert(doc.length, chunk)
+  }
+  doc.delete(10, 50)
+  const ops = doc.getOpLog()
+  assert.equal(ops.length, 40_050)
+
+  const t0 = performance.now()
+  const timeline = new OpTimeline(ops)
+  const atStart = timeline.textAt(0)
+  const atMid = timeline.textAt(20_000)
+  const atEnd = timeline.textAt(ops.length)
+  const elapsed = performance.now() - t0
+
+  assert.equal(atStart, "")
+  assert.equal(atMid.length, 20_000)
+  assert.equal(atEnd, doc.toString())
+  assert.ok(
+    elapsed < 400,
+    `40k OpTimeline construction + textAt(0/20k/end) took ${elapsed.toFixed(1)}ms (expected < 400ms)`,
+  )
+})

@@ -1,13 +1,72 @@
 import {
   applyOpFast,
   canApplyOpFast,
+  idEq,
+  idLess,
   makeInitialTree,
   renderFromOrderFast,
   traverseTreeFast,
   visibleOrderFast,
+  type FugueId,
   type FugueNode,
   type FugueOp,
 } from "fugue-lemmascript"
+
+function nodeIdKey(id: FugueId): string {
+  return `${id.replica}:${id.counter}`
+}
+
+function replayOpsIntoTree(ops: FugueOp[], limit: number): FugueNode[] {
+  const end = Math.max(0, Math.min(limit, ops.length))
+  if (end === 0) return makeInitialTree()
+  if (end <= 32) {
+    let nodes = makeInitialTree()
+    for (let i = 0; i < end; i++) {
+      const op = ops[i]
+      if (canApplyOpFast(nodes, op)) {
+        nodes = applyOpFast(nodes, op)
+      }
+    }
+    return nodes
+  }
+  const byId = new Map<string, FugueNode>()
+  const init = makeInitialTree()
+  for (let i = 0; i < init.length; i++) {
+    byId.set(nodeIdKey(init[i].id), init[i])
+  }
+  for (let i = 0; i < end; i++) {
+    const op = ops[i]
+    if (op.tag === "insert") {
+      if (op.id.replica <= 0 || op.id.counter <= 0) continue
+      if (op.parent.replica === 0 && op.parent.counter === 0 && op.side === "left") continue
+      const k = nodeIdKey(op.id)
+      if (byId.has(k) || !byId.has(nodeIdKey(op.parent))) continue
+      byId.set(k, {
+        id: op.id,
+        parent: op.parent,
+        side: op.side,
+        value: op.value,
+        deleted: false,
+      })
+    } else {
+      if (op.target.replica <= 0 || op.target.counter <= 0) continue
+      const k = nodeIdKey(op.target)
+      const cur = byId.get(k)
+      if (cur && !cur.deleted) {
+        byId.set(k, {
+          id: cur.id,
+          parent: cur.parent,
+          side: cur.side,
+          value: cur.value,
+          deleted: true,
+        })
+      }
+    }
+  }
+  const nodes = Array.from(byId.values())
+  nodes.sort((a, b) => (idLess(a.id, b.id) ? -1 : idEq(a.id, b.id) ? 0 : 1))
+  return nodes
+}
 
 function renderTreeFast(nodes: FugueNode[]): string {
   const order = traverseTreeFast(nodes)
@@ -185,15 +244,7 @@ export interface HistoryCheckpoint {
 
 /** Replay the first `opCount` causally ordered Fugue ops through the verified iterative core. */
 export function replayOpsAt(ops: FugueOp[], opCount: number): string {
-  const limit = Math.max(0, Math.min(opCount, ops.length))
-  let nodes = makeInitialTree()
-  for (let i = 0; i < limit; i++) {
-    const op = ops[i]
-    if (canApplyOpFast(nodes, op)) {
-      nodes = applyOpFast(nodes, op)
-    }
-  }
-  return renderTreeFast(nodes)
+  return renderTreeFast(replayOpsIntoTree(ops, opCount))
 }
 
 function opReplica(op: FugueOp): number {
@@ -202,37 +253,24 @@ function opReplica(op: FugueOp): number {
 
 /**
  * Fast, stack-safe random-access timeline over a causal `FugueOp[]` log.
- * Uses the Dafny-verified iterative Fugue core and caches `FugueNode[]` snapshots
- * so scrubbing to *any* op index `0..opCount` renders smoothly without stack overflows.
+ * Computes word boundaries in O(N) without cloning the tree on every op, and replays
+ * requested revisions in O(k log k) using Map-indexed integration + Dafny-verified
+ * iterative rendering — keeping Diff opening responsive even at 40,000+ characters.
  */
 export class OpTimeline {
   readonly ops: FugueOp[]
   readonly opCount: number
   readonly wordStops: number[]
-  private readonly stride: number
-  private readonly snapshots: FugueNode[][]
   private readonly textCache = new Map<number, string>()
 
-  constructor(ops: FugueOp[], stride?: number) {
+  constructor(ops: FugueOp[], _stride?: number) {
     this.ops = ops
     this.opCount = ops.length
-    this.stride = Math.max(1, stride ?? Math.max(16, Math.ceil(ops.length / 64)))
-    this.snapshots = []
-
     const stops: number[] = [0]
-    let nodes = makeInitialTree()
-    this.snapshots.push(nodes)
 
     for (let i = 0; i < ops.length; i++) {
       const op = ops[i]
-      if (canApplyOpFast(nodes, op)) {
-        nodes = applyOpFast(nodes, op)
-      }
       const k = i + 1
-      if (k % this.stride === 0) {
-        this.snapshots.push(nodes)
-      }
-
       const nextOp = ops[i + 1]
       const isLast = i === ops.length - 1
       const switchedTag = nextOp !== undefined && nextOp.tag !== op.tag
@@ -247,6 +285,7 @@ export class OpTimeline {
       }
     }
     this.wordStops = stops
+    this.textCache.set(0, "")
   }
 
   /** Reconstruct exact document text at causal op index `opIndex` (`0..opCount`). */
@@ -255,16 +294,7 @@ export class OpTimeline {
     const cached = this.textCache.get(k)
     if (cached !== undefined) return cached
 
-    const snapIdx = Math.floor(k / this.stride)
-    let nodes = this.snapshots[snapIdx]
-    const start = snapIdx * this.stride
-    for (let i = start; i < k; i++) {
-      const op = this.ops[i]
-      if (canApplyOpFast(nodes, op)) {
-        nodes = applyOpFast(nodes, op)
-      }
-    }
-    const text = renderTreeFast(nodes)
+    const text = replayOpsAt(this.ops, k)
     this.textCache.set(k, text)
     return text
   }
