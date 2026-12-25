@@ -1,17 +1,13 @@
 import { DurableObject } from "cloudflare:workers"
+import { type SyncRoom } from "fugue-lemmascript"
 import {
-  FugueDoc,
-  SyncRoom,
-  chunkOps,
-  parseFugueOp,
-  parseFugueOps,
-  type FugueOp,
-} from "fugue-lemmascript"
-import {
-  COCOUNT_ROOM_OPTIONS,
   sanitizeRoomId,
   type CocountServerMessage,
 } from "../shared/protocol.js"
+import {
+  appendCocountBatchRows,
+  loadAndMigrateCocountRoom,
+} from "./storage.js"
 
 export interface Env {
   ASSETS: Fetcher
@@ -23,112 +19,15 @@ interface SocketAttachment {
   roomId: string
 }
 
-const LEGACY_KV_KEY = "fugue_doc_v1"
-const BATCH_ROW_CHUNK_SIZE = 2_000
-
 export class CocountRoom extends DurableObject<Env> {
   private room: SyncRoom | null = null
   private loading: Promise<SyncRoom> | null = null
-  private schemaReady = false
-
-  private ensureSchema(): void {
-    if (this.schemaReady) return
-    // Store one row per persisted op batch WITHOUT AUTOINCREMENT (1 SQLite row write per message,
-    // avoiding both per-op write amplification and sqlite_sequence overhead on the Free plan).
-    this.ctx.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS fugue_batches (
-        seq INTEGER PRIMARY KEY,
-        ops_json TEXT NOT NULL
-      )
-    `)
-    this.schemaReady = true
-  }
-
-  private appendBatchRows(ops: FugueOp[]): void {
-    if (ops.length === 0) return
-    this.ensureSchema()
-    const chunks = chunkOps(ops, BATCH_ROW_CHUNK_SIZE)
-    this.ctx.storage.transactionSync(() => {
-      for (const batch of chunks) {
-        this.ctx.storage.sql.exec(
-          "INSERT INTO fugue_batches (ops_json) VALUES (?)",
-          JSON.stringify(batch),
-        )
-      }
-    })
-  }
-
-  private hasLegacyOpsTable(): boolean {
-    const rows = this.ctx.storage.sql
-      .exec<{ name: string }>(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'fugue_ops'",
-      )
-      .toArray()
-    return rows.length > 0
-  }
 
   private async ensureRoom(roomId: string): Promise<SyncRoom> {
     if (this.room) return this.room
     if (!this.loading) {
       this.loading = (async () => {
-        this.ensureSchema()
-        const batches: FugueOp[][] = []
-
-        // 1. Backward compatibility: read any legacy row-per-op `fugue_ops` rows first
-        if (this.hasLegacyOpsTable()) {
-          const legacyRows = this.ctx.storage.sql
-            .exec<{ op_json: string }>("SELECT op_json FROM fugue_ops ORDER BY seq ASC")
-            .toArray()
-          const legacyOps: FugueOp[] = []
-          for (const row of legacyRows) {
-            try {
-              const op = parseFugueOp(JSON.parse(row.op_json), { allowLegacySurrogate: true })
-              if (op) legacyOps.push(op)
-            } catch {
-              // Skip any corrupt row rather than losing the entire room
-            }
-          }
-          if (legacyOps.length > 0) batches.push(legacyOps)
-        }
-
-        // 2. Read current row-per-batch `fugue_batches` rows
-        const batchRows = this.ctx.storage.sql
-          .exec<{ ops_json: string }>("SELECT ops_json FROM fugue_batches ORDER BY seq ASC")
-          .toArray()
-        for (const row of batchRows) {
-          try {
-            const ops = parseFugueOps(JSON.parse(row.ops_json), {
-              maxOps: 500_000,
-              allowLegacySurrogate: true,
-            })
-            if (ops && ops.length > 0) batches.push(ops)
-          } catch {
-            // Skip any corrupt row rather than losing the entire room
-          }
-        }
-
-        // 3. One-time migration from legacy single-value KV snapshot if SQLite is empty
-        if (batches.length === 0) {
-          const legacySaved = await this.ctx.storage.get<string>(LEGACY_KV_KEY)
-          if (legacySaved) {
-            try {
-              const legacyDoc = FugueDoc.load(legacySaved, 1)
-              const opLog = legacyDoc.getOpLog()
-              if (opLog.length > 0) {
-                this.appendBatchRows(opLog)
-                batches.push(opLog)
-              }
-              await this.ctx.storage.delete(LEGACY_KV_KEY)
-            } catch {
-              // Ignore corrupt legacy KV snapshot
-            }
-          }
-        }
-
-        const room = SyncRoom.fromOpBatches(batches, {
-          roomId,
-          ...COCOUNT_ROOM_OPTIONS,
-        })
+        const room = await loadAndMigrateCocountRoom(roomId, this.ctx.storage)
 
         // Re-register any already-accepted hibernated WebSockets seamlessly on wakeup
         for (const ws of this.activeSockets()) {
@@ -221,7 +120,14 @@ export class CocountRoom extends DurableObject<Env> {
     const wsMatch = url.pathname.match(/^\/api\/room\/([^/]+)\/ws$/)
     const roomId = wsMatch ? sanitizeRoomId(decodeURIComponent(wsMatch[1])) : "default"
 
-    const room = await this.ensureRoom(roomId)
+    let room: SyncRoom
+    try {
+      room = await this.ensureRoom(roomId)
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err)
+      console.error("CocountRoom failed to load storage:", detail)
+      return new Response("Failed to load room state from durable storage.", { status: 500 })
+    }
 
     const pair = new WebSocketPair()
     const [client, server] = Object.values(pair)
@@ -251,7 +157,19 @@ export class CocountRoom extends DurableObject<Env> {
     if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return
     const rec = raw as Record<string, unknown>
 
-    const room = await this.ensureRoom(att.roomId)
+    let room: SyncRoom
+    try {
+      room = await this.ensureRoom(att.roomId)
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err)
+      console.error("CocountRoom failed to load storage:", detail)
+      this.sendWs(ws, {
+        type: "error",
+        message: "Could not load room storage — reconnecting to retry.",
+      })
+      this.closeSocket(ws, 1011, "load failed")
+      return
+    }
     room.connect(att.sid)
 
     if (rec.type === "hello") {
@@ -271,7 +189,7 @@ export class CocountRoom extends DurableObject<Env> {
 
     if (rec.type === "ops") {
       const res = await room.handleOpsAsync(att.sid, rec.ops, async (newlyApplied) => {
-        this.appendBatchRows(newlyApplied)
+        appendCocountBatchRows(this.ctx.storage, newlyApplied)
       })
       if (res.ok) {
         this.sendWs(ws, res.ack)

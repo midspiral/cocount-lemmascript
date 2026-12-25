@@ -443,7 +443,9 @@ export class RoomClient {
         }
       } else if (msg.type === "ops") {
         if (this.composing) {
-          this.deferredWsOps.push(...msg.ops)
+          for (let i = 0; i < msg.ops.length; i++) {
+            this.deferredWsOps.push(msg.ops[i])
+          }
         } else {
           this.applyServerOps(msg.ops)
         }

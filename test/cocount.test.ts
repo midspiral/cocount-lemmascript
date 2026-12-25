@@ -23,6 +23,11 @@ import {
   sanitizeRoomId,
 } from "../shared/protocol"
 import { RoomClient } from "../src/sync"
+import {
+  LEGACY_KV_KEY,
+  loadAndMigrateCocountRoom,
+  type CocountRoomStorage,
+} from "../worker/storage"
 
 test("countWords and countChars match counter.reflective.ink semantics", () => {
   assert.equal(countWords(""), 0)
@@ -574,5 +579,134 @@ test("RoomClient upgrades legacy v1 FugueDoc localStorage snapshot seamlessly & 
     ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = origBC
     ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = origWS
     ;(globalThis as unknown as { localStorage: unknown }).localStorage = origLS
+  }
+})
+
+test("Wave 2: CoCount KV migration propagates SQLite write failures, retries cleanly, and rejects unresolved pending ops", async () => {
+  const makeStorageDouble = (opts: { failInsertOnce?: boolean; failDeleteOnce?: boolean } = {}) => {
+    const kv = new Map<string, unknown>()
+    const batches: string[] = []
+    let failInsert = Boolean(opts.failInsertOnce)
+    let failDelete = Boolean(opts.failDeleteOnce)
+
+    const storage: CocountRoomStorage = {
+      sql: {
+        exec(query: string, ...bindings: unknown[]) {
+          const q = query.trim()
+          if (q.startsWith("CREATE TABLE")) return { toArray: () => [] }
+          if (q.includes("sqlite_master")) return { toArray: () => [] }
+          if (q.startsWith("SELECT ops_json FROM fugue_batches")) {
+            return { toArray: () => batches.map((ops_json) => ({ ops_json })) }
+          }
+          if (q.startsWith("INSERT INTO fugue_batches")) {
+            if (failInsert) {
+              failInsert = false
+              throw new Error("SQLITE_BUSY: simulated migration write failure")
+            }
+            batches.push(String(bindings[0]))
+            return { toArray: () => [] }
+          }
+          throw new Error(`Unexpected SQL in test double: ${q}`)
+        },
+      },
+      async get<T>(key: string): Promise<T | undefined> {
+        return kv.get(key) as T | undefined
+      },
+      async delete(key: string): Promise<boolean> {
+        if (failDelete) {
+          failDelete = false
+          throw new Error("simulated KV delete failure")
+        }
+        return kv.delete(key)
+      },
+      transactionSync<T>(closure: () => T): T {
+        const snapshotLen = batches.length
+        try {
+          return closure()
+        } catch (err) {
+          batches.length = snapshotLen
+          throw err
+        }
+      },
+    }
+    return { storage, kv, batches }
+  }
+
+  // 1. Failed SQLite insert MUST reject (never open empty writable room!), keep KV intact, and succeed on retry!
+  {
+    const { storage, kv, batches } = makeStorageDouble({ failInsertOnce: true })
+    const legacy = new FugueDoc(7)
+    legacy.insert(0, "Legacy CoCount draft!")
+    kv.set(LEGACY_KV_KEY, legacy.save())
+
+    await assert.rejects(
+      () => loadAndMigrateCocountRoom("migrate-retry-room", storage),
+      /SQLITE_BUSY/,
+    )
+    assert.equal(batches.length, 0, "Failed transaction must leave zero partial SQLite rows")
+    assert.ok(kv.has(LEGACY_KV_KEY), "Legacy KV snapshot MUST be retained after failed SQLite insert")
+
+    // Retry once transient error clears -> migrates cleanly and deletes legacy KV!
+    const room = await loadAndMigrateCocountRoom("migrate-retry-room", storage)
+    assert.equal(room.getText(), "Legacy CoCount draft!")
+    assert.equal(batches.length, 1)
+    assert.equal(kv.has(LEGACY_KV_KEY), false)
+  }
+
+  // 2. Crash between SQLite commit and KV delete recovers on next load without duplicating batch rows!
+  {
+    const { storage, kv, batches } = makeStorageDouble({ failDeleteOnce: true })
+    const legacy = new FugueDoc(8)
+    legacy.insert(0, "Crash before KV delete")
+    kv.set(LEGACY_KV_KEY, legacy.save())
+
+    await assert.rejects(
+      () => loadAndMigrateCocountRoom("migrate-crash-room", storage),
+      /simulated KV delete failure/,
+    )
+    assert.equal(batches.length, 1)
+    assert.ok(kv.has(LEGACY_KV_KEY))
+
+    const room = await loadAndMigrateCocountRoom("migrate-crash-room", storage)
+    assert.equal(room.getText(), "Crash before KV delete")
+    assert.equal(batches.length, 1, "Must not duplicate already-migrated SQLite batch rows")
+    assert.equal(kv.has(LEGACY_KV_KEY), false)
+  }
+
+  // 3. Valid JSON KV snapshot with an unresolved missing parent MUST reject and retain the KV snapshot!
+  {
+    const { storage, kv, batches } = makeStorageDouble()
+    const orphanSnapshot = JSON.stringify({
+      version: 1,
+      replicaId: 2,
+      counter: 1,
+      ops: [
+        {
+          tag: "insert",
+          id: { replica: 2, counter: 1 },
+          parent: { replica: 99, counter: 1 },
+          side: "right",
+          value: "x",
+        },
+      ],
+      pending: [],
+    })
+    kv.set(LEGACY_KV_KEY, orphanSnapshot)
+
+    await assert.rejects(
+      () => loadAndMigrateCocountRoom("migrate-orphan-room", storage),
+      /unresolved pending/,
+    )
+    assert.equal(batches.length, 0)
+    assert.equal(kv.get(LEGACY_KV_KEY), orphanSnapshot, "Unresolved KV snapshot MUST remain intact")
+  }
+
+  // 4. Corrupt JSON KV snapshot MUST reject and retain the KV snapshot!
+  {
+    const { storage, kv, batches } = makeStorageDouble()
+    kv.set(LEGACY_KV_KEY, "{not valid json")
+    await assert.rejects(() => loadAndMigrateCocountRoom("migrate-corrupt-room", storage))
+    assert.equal(batches.length, 0)
+    assert.equal(kv.get(LEGACY_KV_KEY), "{not valid json")
   }
 })
