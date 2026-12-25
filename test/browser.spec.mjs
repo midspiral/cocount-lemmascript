@@ -15,7 +15,7 @@ import { createServer } from "node:http"
 import { extname, join, resolve } from "node:path"
 import { chromium } from "playwright-core"
 import { WebSocketServer } from "ws"
-import { SyncRoom, parseClientMessage } from "fugue-lemmascript"
+import { FugueDoc, SyncRoom } from "fugue-lemmascript"
 import { COCOUNT_ROOM_OPTIONS, sanitizeRoomId } from "../shared/protocol.ts"
 
 const DIST_DIR = resolve("dist")
@@ -49,6 +49,9 @@ function startTestServer() {
   const rooms = new Map()
   const socketsByRoom = new Map()
   const failSaveCounters = new Map()
+  const pausedRooms = new Set()
+  const delayedWelcomeCounts = new Map()
+  const heldMessages = new Map()
   let sidSeq = 0
 
   function getRoom(roomId) {
@@ -97,26 +100,21 @@ function startTestServer() {
       room.connect(sid)
       broadcastPeers(roomId)
 
-      ws.on("message", async (data) => {
-        let raw
-        try {
-          raw = JSON.parse(String(data))
-        } catch {
-          return
-        }
-        const msg = parseClientMessage(raw, { maxOps: COCOUNT_ROOM_OPTIONS.maxOpsPerMessage })
-        if (!msg) return
-
-        if (msg.type === "hello") {
-          const r = room.handleHello(sid, msg)
+      const processMessage = async (raw) => {
+        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return
+        if (raw.type === "hello") {
+          const r = room.handleHello(sid, raw)
           if (r.ok) {
-            ws.send(JSON.stringify(r.welcome))
-            ws.send(JSON.stringify({ type: "peers", peers: set.size }))
-          } else {
-            ws.close(1011, r.reason)
+            if (ws.readyState === 1) {
+              ws.send(JSON.stringify(r.welcome))
+              ws.send(JSON.stringify({ type: "peers", peers: set.size }))
+            }
+          } else if (ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: "error", message: `Sync handshake failed (${r.reason}).` }))
+            ws.close(1008, r.reason)
           }
-        } else if (msg.type === "ops") {
-          const r = await room.handleOpsAsync(sid, msg.ops, async () => {
+        } else if (raw.type === "ops") {
+          const r = await room.handleOpsAsync(sid, raw.ops, async () => {
             const left = failSaveCounters.get(roomId) ?? 0
             if (left > 0) {
               failSaveCounters.set(roomId, left - 1)
@@ -145,6 +143,33 @@ function startTestServer() {
             }
           }
         }
+      }
+
+      ws.on("message", async (data) => {
+        let raw
+        try {
+          raw = JSON.parse(String(data))
+        } catch {
+          return
+        }
+        if (raw?.type === "hello") {
+          const delayLeft = delayedWelcomeCounts.get(roomId) ?? 0
+          if (delayLeft > 0) {
+            delayedWelcomeCounts.set(roomId, delayLeft - 1)
+            // Keep this tab's handshake pending indefinitely until released or closed
+            const q = heldMessages.get(roomId) ?? []
+            q.push(() => processMessage(raw))
+            heldMessages.set(roomId, q)
+            return
+          }
+        }
+        if (pausedRooms.has(roomId) && raw?.type === "ops") {
+          const q = heldMessages.get(roomId) ?? []
+          q.push(() => processMessage(raw))
+          heldMessages.set(roomId, q)
+          return
+        }
+        await processMessage(raw)
       })
 
       ws.on("close", () => {
@@ -161,6 +186,18 @@ function startTestServer() {
     getRoom,
     failNextSaves(roomId, count) {
       failSaveCounters.set(roomId, count)
+    },
+    pauseOps(roomId) {
+      pausedRooms.add(roomId)
+    },
+    async resumeOps(roomId) {
+      pausedRooms.delete(roomId)
+      const q = heldMessages.get(roomId) ?? []
+      heldMessages.delete(roomId)
+      for (const fn of q) await fn()
+    },
+    delayNextWelcomes(roomId, count) {
+      delayedWelcomeCounts.set(roomId, count)
     },
   }
 }
@@ -417,6 +454,195 @@ try {
 
     await ctx.close()
     console.log("ok   browser test 5: real Chromium single-press replace undo & reload persistence")
+  }
+
+  // ── Test 6 (Wave 1 P1 #1): Selection-aware editing preserves Fugue non-interleaving & opposite deletes ──
+  {
+    // 6a. "apple" + concurrent "cat " & "dog " typed char-by-char at offset 0 -> "cat dog apple" / "dog cat apple"
+    const roomId = "browser-non-interleaving"
+    const ctxA = await browser.newContext()
+    const ctxB = await browser.newContext()
+    const pageA = await ctxA.newPage()
+    const pageB = await ctxB.newPage()
+
+    await pageA.goto(`${baseUrl}/#${roomId}`)
+    await pageB.goto(`${baseUrl}/#${roomId}`)
+    await pageA.waitForFunction(() => document.body.innerText.includes("2 peers"))
+
+    const taA = pageA.locator("textarea")
+    const taB = pageB.locator("textarea")
+    await taA.focus()
+    await pageA.keyboard.type("apple")
+    await pageB.waitForFunction(() => document.querySelector("textarea")?.value === "apple")
+
+    // Delay WS ops so both browsers type concurrently while disconnected from each other's ops
+    server.pauseOps(roomId)
+    await taA.focus()
+    await pageA.evaluate(() => document.querySelector("textarea").setSelectionRange(0, 0))
+    for (const ch of "cat ") await pageA.keyboard.type(ch)
+    assert.equal(await taA.inputValue(), "cat apple")
+
+    await taB.focus()
+    await pageB.evaluate(() => document.querySelector("textarea").setSelectionRange(0, 0))
+    for (const ch of "dog ") await pageB.keyboard.type(ch)
+    assert.equal(await taB.inputValue(), "dog apple")
+
+    await server.resumeOps(roomId)
+    await pageA.waitForFunction(
+      () => (document.querySelector("textarea")?.value.length ?? 0) === "cat dog apple".length,
+      undefined,
+      { timeout: 5_000 },
+    )
+    await pageB.waitForFunction(
+      () => (document.querySelector("textarea")?.value.length ?? 0) === "cat dog apple".length,
+      undefined,
+      { timeout: 5_000 },
+    )
+    const valA = await taA.inputValue()
+    const valB = await taB.inputValue()
+    assert.equal(valA, valB)
+    assert.ok(
+      valA === "cat dog apple" || valA === "dog cat apple",
+      `Words interleaved! Expected 'cat dog apple' or 'dog cat apple', got ${JSON.stringify(valA)}`,
+    )
+    await ctxA.close()
+    await ctxB.close()
+
+    // 6b. "aa" -> two browsers delete opposite 'a's via Backspace -> merges to "" (NEVER "a"!)
+    const roomIdDel = "browser-opposite-delete"
+    const ctxC = await browser.newContext()
+    const ctxD = await browser.newContext()
+    const pageC = await ctxC.newPage()
+    const pageD = await ctxD.newPage()
+    await pageC.goto(`${baseUrl}/#${roomIdDel}`)
+    await pageD.goto(`${baseUrl}/#${roomIdDel}`)
+    await pageC.waitForFunction(() => document.body.innerText.includes("2 peers"))
+    const taC = pageC.locator("textarea")
+    const taD = pageD.locator("textarea")
+    await taC.focus()
+    await pageC.keyboard.type("aa")
+    await pageD.waitForFunction(() => document.querySelector("textarea")?.value === "aa")
+
+    server.pauseOps(roomIdDel)
+    await taC.focus()
+    await pageC.evaluate(() => document.querySelector("textarea").setSelectionRange(1, 1))
+    await pageC.keyboard.press("Backspace") // deletes first 'a'
+    assert.equal(await taC.inputValue(), "a")
+
+    await taD.focus()
+    await pageD.evaluate(() => document.querySelector("textarea").setSelectionRange(2, 2))
+    await pageD.keyboard.press("Backspace") // deletes second 'a'
+    assert.equal(await taD.inputValue(), "a")
+
+    await server.resumeOps(roomIdDel)
+    await pageC.waitForFunction(() => document.querySelector("textarea")?.value === "", undefined, {
+      timeout: 5_000,
+    })
+    await pageD.waitForFunction(() => document.querySelector("textarea")?.value === "", undefined, {
+      timeout: 5_000,
+    })
+    assert.equal(server.getRoom(roomIdDel).getText(), "")
+    await ctxC.close()
+    await ctxD.close()
+    console.log("ok   browser test 6: selection-aware editing preserved non-interleaving ('cat dog apple') & opposite deletes ('aa' -> '')")
+  }
+
+  // ── Test 7 (Wave 1 P1 #2): Offline Tab A -> BC to online Tab B -> Tab A closes -> Tab B appends 'B' -> "AB"! ──
+  {
+    const roomId = "browser-offline-tab-bc"
+    server.delayNextWelcomes(roomId, 1) // First tab (Tab A) stays waiting for welcome!
+
+    const sharedCtx = await browser.newContext()
+    const tabA = await sharedCtx.newPage()
+    await tabA.goto(`${baseUrl}/#${roomId}`)
+    // Wait briefly so Tab A's hello is held by server
+    await new Promise((r) => setTimeout(r, 150))
+
+    // Tab B in SAME browser context connects online immediately
+    const tabB = await sharedCtx.newPage()
+    await tabB.goto(`${baseUrl}/#${roomId}`)
+    await tabB.waitForFunction(() => document.querySelector(".dot.online") !== null, undefined, {
+      timeout: 5_000,
+    })
+
+    // Offline Tab A types 'A' -> reaches online Tab B via BroadcastChannel
+    const taA = tabA.locator("textarea")
+    const taB = tabB.locator("textarea")
+    await taA.focus()
+    await tabA.keyboard.type("A")
+    await tabB.waitForFunction(() => document.querySelector("textarea")?.value === "A", undefined, {
+      timeout: 5_000,
+    })
+
+    // Close Tab A BEFORE Tab B types 'B'!
+    await tabA.close()
+    await taB.focus()
+    await tabB.evaluate(() => {
+      const el = document.querySelector("textarea")
+      el.setSelectionRange(el.value.length, el.value.length)
+    })
+    await tabB.keyboard.type("B")
+
+    // Server AND a fresh third browser context MUST both show "AB" (never empty!)
+    await tabB.waitForFunction(() => document.querySelector("textarea")?.value === "AB", undefined, {
+      timeout: 5_000,
+    })
+    await new Promise((r) => setTimeout(r, 200))
+    assert.equal(server.getRoom(roomId).getText(), "AB")
+
+    const readerCtx = await browser.newContext()
+    const readerPage = await readerCtx.newPage()
+    await readerPage.goto(`${baseUrl}/#${roomId}`)
+    await readerPage.waitForFunction(() => document.querySelector("textarea")?.value === "AB", undefined, {
+      timeout: 5_000,
+    })
+    await readerCtx.close()
+    await sharedCtx.close()
+    console.log("ok   browser test 7: online Tab B forwarded offline Tab A's BC edit before dependent 'B' -> 'AB'")
+  }
+
+  // ── Test 8 (Wave 1 P1 #4): Room with 50,001 deleted tombstones remains joinable & reloadable! ──
+  {
+    const roomId = "browser-50k-tombstones"
+    const room = server.getRoom(roomId)
+    const seedDoc = new FugueDoc(99)
+    const ins = seedDoc.insert(0, "x".repeat(50_001))
+    const del = seedDoc.delete(0, 50_001)
+    room.connect("seeder")
+    for (let i = 0; i < ins.length; i += 2_000) {
+      const r = room.handleOps("seeder", ins.slice(i, i + 2_000))
+      assert.equal(r.ok, true)
+    }
+    for (let i = 0; i < del.length; i += 2_000) {
+      const r = room.handleOps("seeder", del.slice(i, i + 2_000))
+      assert.equal(r.ok, true)
+    }
+    room.disconnect("seeder")
+    assert.equal(room.getText(), "")
+    assert.equal(room.getDoc().getSyncState().deleted.length, 50_001)
+
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+    await page.goto(`${baseUrl}/#${roomId}`)
+    await page.waitForFunction(() => document.querySelector(".dot.online") !== null, undefined, {
+      timeout: 15_000,
+    })
+    const ta = page.locator("textarea")
+    await ta.focus()
+    await page.keyboard.type("ok")
+    await new Promise((r) => setTimeout(r, 200))
+    assert.equal(room.getText(), "ok")
+
+    // Reload: returning client sends hello with 50,001 deleted IDs -> must reconnect cleanly!
+    await page.reload()
+    await page.waitForFunction(() => document.querySelector("textarea")?.value === "ok", undefined, {
+      timeout: 15_000,
+    })
+    await page.waitForFunction(() => document.querySelector(".dot.online") !== null, undefined, {
+      timeout: 15_000,
+    })
+    await ctx.close()
+    console.log("ok   browser test 8: room with 50,001 deleted IDs opened, edited, and reloaded cleanly")
   }
 } finally {
   await browser.close()

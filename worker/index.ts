@@ -3,7 +3,6 @@ import {
   FugueDoc,
   SyncRoom,
   chunkOps,
-  parseClientMessage,
   parseFugueOp,
   parseFugueOps,
   type FugueOp,
@@ -249,18 +248,20 @@ export class CocountRoom extends DurableObject<Env> {
     } catch {
       return
     }
-    const parsed = parseClientMessage(raw, {
-      maxOps: COCOUNT_ROOM_OPTIONS.maxOpsPerMessage,
-    })
-    if (!parsed) return
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return
+    const rec = raw as Record<string, unknown>
 
     const room = await this.ensureRoom(att.roomId)
     room.connect(att.sid)
 
-    if (parsed.type === "hello") {
-      const res = room.handleHello(att.sid, parsed)
+    if (rec.type === "hello") {
+      const res = room.handleHello(att.sid, rec)
       if (!res.ok) {
-        this.closeSocket(ws, 1011, res.reason)
+        this.sendWs(ws, {
+          type: "error",
+          message: `Sync handshake failed (${res.reason}).`,
+        })
+        this.closeSocket(ws, 1008, res.reason)
         return
       }
       this.sendWs(ws, res.welcome)
@@ -268,8 +269,8 @@ export class CocountRoom extends DurableObject<Env> {
       return
     }
 
-    if (parsed.type === "ops") {
-      const res = await room.handleOpsAsync(att.sid, parsed.ops, async (newlyApplied) => {
+    if (rec.type === "ops") {
+      const res = await room.handleOpsAsync(att.sid, rec.ops, async (newlyApplied) => {
         this.appendBatchRows(newlyApplied)
       })
       if (res.ok) {

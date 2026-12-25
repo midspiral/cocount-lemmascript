@@ -26,6 +26,9 @@ export const COCOUNT_ROOM_OPTIONS = {
   allowLegacySurrogate: false,
 } as const
 
+export const COCOUNT_MAX_WIRE_OPS = 500_000
+export const COCOUNT_MAX_SYNC_STATE_ENTRIES = COCOUNT_ROOM_OPTIONS.maxNodes
+
 /** Cloudflare Durable Object -> Client messages (`fugue-lemmascript` sync + Cocount presence/errors). */
 export type CocountServerMessage =
   | SyncServerMessage
@@ -39,8 +42,18 @@ export type TabMessage =
   | { type: "sync-res"; roomId: string; from: number; to: number; ops: FugueOp[] }
   | { type: "bye"; roomId: string; from: number }
 
+export function parseCocountClientMessage(raw: unknown): SyncClientMessage | null {
+  return parseClientMessage(raw, {
+    maxOps: COCOUNT_ROOM_OPTIONS.maxOpsPerMessage,
+    maxSyncStateEntries: COCOUNT_MAX_SYNC_STATE_ENTRIES,
+  })
+}
+
 export function parseCocountServerMessage(raw: unknown): CocountServerMessage | null {
-  const syncMsg = parseServerMessage(raw, { maxOps: 500_000 })
+  const syncMsg = parseServerMessage(raw, {
+    maxOps: COCOUNT_MAX_WIRE_OPS,
+    maxSyncStateEntries: COCOUNT_MAX_SYNC_STATE_ENTRIES,
+  })
   if (syncMsg) return syncMsg
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null
   const rec = raw as Record<string, unknown>

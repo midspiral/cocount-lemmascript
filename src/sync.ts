@@ -2,13 +2,17 @@ import {
   FugueDoc,
   SyncClient,
   parseFugueOps,
+  parseSyncState,
   type CursorAnchor,
   type FugueOp,
   type SyncClientMessage,
   type SyncRejectedMessage,
   type SyncWelcomeMessage,
+  type TextEditHint,
 } from "fugue-lemmascript"
 import {
+  COCOUNT_MAX_SYNC_STATE_ENTRIES,
+  COCOUNT_MAX_WIRE_OPS,
   parseCocountServerMessage,
   type TabMessage,
 } from "../shared/protocol.js"
@@ -81,6 +85,8 @@ export class RoomClient {
   private deferredWsOps: FugueOp[] = []
   private deferredBcOps: FugueOp[] = []
   private deferredRejects: SyncRejectedMessage[] = []
+  private outboundChunks: FugueOp[][] = []
+  private chunkInFlight = false
   private storageWarningDismissed = false
   private localTabPeers = new Set<number>()
   private wsPeers = 0
@@ -190,11 +196,38 @@ export class RoomClient {
     }
   }
 
+  private enqueueOutboundChunks(chunks: FugueOp[][]): void {
+    if (chunks.length === 0) return
+    for (const chunk of chunks) {
+      if (chunk.length > 0) this.outboundChunks.push(chunk)
+    }
+    this.pumpOutboundChunks()
+  }
+
+  private pumpOutboundChunks(): void {
+    if (this.chunkInFlight || this.outboundChunks.length === 0) return
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return
+    const next = this.outboundChunks.shift()!
+    this.chunkInFlight = true
+    this.sendWs({ type: "ops", ops: next })
+  }
+
+  private resetOutboundChunks(): void {
+    this.outboundChunks = []
+    this.chunkInFlight = false
+  }
+
   private applyBroadcastOps(ops: FugueOp[]): void {
     if (ops.length === 0) return
-    this.applyRemoteWithHooks(
-      () => this.sync.applyLocalPeerOps(this.roomId, ops).applied > 0,
-    )
+    let chunksToForward: FugueOp[][] = []
+    this.applyRemoteWithHooks(() => {
+      const res = this.sync.applyLocalPeerOps(this.roomId, ops)
+      chunksToForward = res.chunks
+      return res.applied > 0
+    })
+    if (chunksToForward.length > 0) {
+      this.enqueueOutboundChunks(chunksToForward)
+    }
   }
 
   private sendTabBye(): void {
@@ -237,13 +270,18 @@ export class RoomClient {
       this.updatePeerCount()
 
       if (msg.type === "ops") {
-        const ops = parseFugueOps(msg.ops, { maxOps: 500_000, allowLegacySurrogate: true })
+        const ops = parseFugueOps(msg.ops, {
+          maxOps: COCOUNT_MAX_WIRE_OPS,
+          allowLegacySurrogate: true,
+        })
         if (ops && ops.length > 0) {
           if (this.composing) this.deferredBcOps.push(...ops)
           else this.applyBroadcastOps(ops)
         }
       } else if (msg.type === "sync-req") {
-        const delta = this.doc.exportDelta(msg.state)
+        const state = parseSyncState(msg.state, COCOUNT_MAX_SYNC_STATE_ENTRIES)
+        if (!state) return
+        const delta = this.doc.exportDelta(state)
         bc.postMessage({
           type: "sync-res",
           roomId: this.roomId,
@@ -252,7 +290,10 @@ export class RoomClient {
           ops: delta,
         } satisfies TabMessage)
       } else if (msg.type === "sync-res" && msg.to === this.sync.getReplicaId()) {
-        const ops = parseFugueOps(msg.ops, { maxOps: 500_000, allowLegacySurrogate: true })
+        const ops = parseFugueOps(msg.ops, {
+          maxOps: COCOUNT_MAX_WIRE_OPS,
+          allowLegacySurrogate: true,
+        })
         if (ops && ops.length > 0) {
           if (this.composing) this.deferredBcOps.push(...ops)
           else this.applyBroadcastOps(ops)
@@ -306,14 +347,13 @@ export class RoomClient {
     }
 
     this.status = "online"
+    this.resetOutboundChunks()
     if (res.chunks.length === 0) {
       this.reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS
       this.error = null
     }
     this.updatePeerCount()
-    for (const ops of res.chunks) {
-      this.sendWs({ type: "ops", ops })
-    }
+    this.enqueueOutboundChunks(res.chunks)
     this.callbacks.onChange()
   }
 
@@ -326,6 +366,7 @@ export class RoomClient {
     if (!rb) return
     const res = rb as ReturnType<SyncClient["onRejected"]>
     if (!res.ignored) {
+      this.resetOutboundChunks()
       this.error = `Edit rejected by server (${res.reason}).`
       this.callbacks.onError?.(this.error)
       this.sendWs(res.resyncHello)
@@ -364,7 +405,20 @@ export class RoomClient {
         return
       }
       const msg = parseCocountServerMessage(raw)
-      if (!msg) return
+      if (!msg) {
+        if (
+          typeof raw === "object" &&
+          raw !== null &&
+          (raw as Record<string, unknown>).type === "welcome"
+        ) {
+          this.status = "offline"
+          this.error = "Sync handshake failed: server welcome payload could not be parsed."
+          this.callbacks.onError?.(this.error)
+          this.ws?.close(1008, "invalid welcome")
+          this.callbacks.onChange()
+        }
+        return
+      }
 
       if (msg.type === "welcome") {
         if (this.composing) {
@@ -379,8 +433,10 @@ export class RoomClient {
           this.applyRemoteWithHooks(() => this.sync.onRemoteOps(msg.ops).applied > 0)
         }
       } else if (msg.type === "ack") {
+        this.chunkInFlight = false
         const ackRes = this.sync.onAck(msg.keys)
         if (ackRes.needsResync) {
+          this.resetOutboundChunks()
           this.sendWs(this.sync.createHelloMessage())
         } else {
           this.reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS
@@ -388,6 +444,7 @@ export class RoomClient {
             this.error = null
             this.callbacks.onChange()
           }
+          this.pumpOutboundChunks()
         }
       } else if (msg.type === "rejected") {
         if (this.composing) {
@@ -413,6 +470,7 @@ export class RoomClient {
       this.deferredWelcome = null
       this.deferredWsOps = []
       this.deferredRejects = []
+      this.resetOutboundChunks()
       this.sync.onDisconnect()
       if (!this.closed) {
         this.status = "offline"
@@ -440,9 +498,7 @@ export class RoomClient {
   private emitLocalResult(res: { ops: FugueOp[]; chunks: FugueOp[][] }): void {
     if (res.ops.length === 0) return
     if (this.sync.isConnected()) {
-      for (const ops of res.chunks) {
-        this.sendWs({ type: "ops", ops })
-      }
+      this.enqueueOutboundChunks(res.chunks)
     }
     if (this.bc) {
       this.bc.postMessage({
@@ -454,7 +510,14 @@ export class RoomClient {
     }
   }
 
-  /** Apply a controlled textarea value change as minimal Fugue CRDT ops. */
+  /** Apply a selection-aware controlled textarea edit as exact Fugue CRDT ops. */
+  applyTextEdit(nextText: string, hint?: TextEditHint): FugueOp[] {
+    const res = this.sync.applyTextEdit(nextText, hint)
+    this.emitLocalResult(res)
+    return res.ops
+  }
+
+  /** Apply a controlled textarea value change as minimal Fugue CRDT ops (value-only fallback). */
   applyText(nextText: string): FugueOp[] {
     const res = this.sync.applyLocalText(nextText)
     this.emitLocalResult(res)

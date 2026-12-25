@@ -198,6 +198,13 @@ export default function App() {
   const isComposingRef = useRef(false)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const pendingSelectionRef = useRef<{ start: CursorAnchor; end: CursorAnchor } | null>(null)
+  const lastSelectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 })
+  const pendingInputHintRef = useRef<{
+    prevSelectionStart: number
+    prevSelectionEnd: number
+    inputType?: string
+  } | null>(null)
+  const compStartSelectionRef = useRef<{ start: number; end: number } | null>(null)
   const clientRef = useRef<RoomClient | null>(null)
 
   // Apply Light/Dark theme attribute
@@ -281,8 +288,29 @@ export default function App() {
     pendingSelectionRef.current = null
     const start = activeClient.doc.offsetToUtf16(activeClient.doc.resolveAnchor(pending.start))
     const end = activeClient.doc.offsetToUtf16(activeClient.doc.resolveAnchor(pending.end))
-    el.setSelectionRange(start, Math.max(start, end))
+    const clampedEnd = Math.max(start, end)
+    el.setSelectionRange(start, clampedEnd)
+    lastSelectionRef.current = { start, end: clampedEnd }
   }, [text])
+
+  // Native `beforeinput` listener captures exact pre-edit selection & inputType for ALL browser edits
+  // (including Backspace / Delete, which React's synthetic `onBeforeInput` does not fire for).
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el || historyOpen) return
+    const onNativeBeforeInput = (ev: InputEvent) => {
+      if (isComposingRef.current) return
+      pendingInputHintRef.current = {
+        prevSelectionStart: el.selectionStart,
+        prevSelectionEnd: el.selectionEnd,
+        inputType: typeof ev.inputType === "string" ? ev.inputType : undefined,
+      }
+    }
+    el.addEventListener("beforeinput", onNativeBeforeInput)
+    return () => {
+      el.removeEventListener("beforeinput", onNativeBeforeInput)
+    }
+  }, [historyOpen, roomId])
 
   // Build fast random-access OpTimeline lazily only when Diff mode is open
   const timeline = useMemo(() => {
@@ -425,17 +453,61 @@ export default function App() {
             rows={8}
             value={displayText}
             aria-label="Collaborative text area"
-            onKeyDown={handleKeyDown}
+            onKeyDown={(e) => {
+              lastSelectionRef.current = {
+                start: e.currentTarget.selectionStart,
+                end: e.currentTarget.selectionEnd,
+              }
+              handleKeyDown(e)
+            }}
+            onSelect={(e) => {
+              lastSelectionRef.current = {
+                start: e.currentTarget.selectionStart,
+                end: e.currentTarget.selectionEnd,
+              }
+            }}
+            onClick={(e) => {
+              lastSelectionRef.current = {
+                start: e.currentTarget.selectionStart,
+                end: e.currentTarget.selectionEnd,
+              }
+            }}
+            onFocus={(e) => {
+              lastSelectionRef.current = {
+                start: e.currentTarget.selectionStart,
+                end: e.currentTarget.selectionEnd,
+              }
+            }}
             onCompositionStart={(e) => {
               isComposingRef.current = true
+              compStartSelectionRef.current = {
+                start: e.currentTarget.selectionStart,
+                end: e.currentTarget.selectionEnd,
+              }
+              pendingInputHintRef.current = null
               setComposingText(e.currentTarget.value)
               clientRef.current?.setComposing(true)
             }}
             onCompositionEnd={(e) => {
               isComposingRef.current = false
-              const finalValue = e.currentTarget.value
+              const el = e.currentTarget
+              const finalValue = el.value
+              const compSel = compStartSelectionRef.current
+              compStartSelectionRef.current = null
               setComposingText(null)
-              clientRef.current?.applyText(finalValue)
+              clientRef.current?.applyTextEdit(
+                finalValue,
+                compSel
+                  ? {
+                      prevSelectionStart: compSel.start,
+                      prevSelectionEnd: compSel.end,
+                      inputType: "insertFromComposition",
+                      nextSelectionStart: el.selectionStart,
+                      nextSelectionEnd: el.selectionEnd,
+                    }
+                  : undefined,
+              )
+              lastSelectionRef.current = { start: el.selectionStart, end: el.selectionEnd }
               clientRef.current?.setComposing(false)
             }}
             onChange={(e) => {
@@ -444,7 +516,19 @@ export default function App() {
                 setComposingText(e.target.value)
                 return
               }
-              clientRef.current?.applyText(e.target.value)
+              const el = e.target
+              const captured = pendingInputHintRef.current
+              pendingInputHintRef.current = null
+              const prevSel = captured ?? {
+                prevSelectionStart: lastSelectionRef.current.start,
+                prevSelectionEnd: lastSelectionRef.current.end,
+              }
+              clientRef.current?.applyTextEdit(el.value, {
+                ...prevSel,
+                nextSelectionStart: el.selectionStart,
+                nextSelectionEnd: el.selectionEnd,
+              })
+              lastSelectionRef.current = { start: el.selectionStart, end: el.selectionEnd }
             }}
           />
         )}
