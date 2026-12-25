@@ -52,6 +52,7 @@ function startTestServer() {
   const pausedRooms = new Set()
   const delayedWelcomeCounts = new Map()
   const heldMessages = new Map()
+  const helloDeletedCounts = new Map()
   let sidSeq = 0
 
   function getRoom(roomId) {
@@ -103,6 +104,10 @@ function startTestServer() {
       const processMessage = async (raw) => {
         if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return
         if (raw.type === "hello") {
+          const delCount = Array.isArray(raw.syncState?.deleted) ? raw.syncState.deleted.length : 0
+          const counts = helloDeletedCounts.get(roomId) ?? []
+          counts.push(delCount)
+          helloDeletedCounts.set(roomId, counts)
           const r = room.handleHello(sid, raw)
           if (r.ok) {
             if (ws.readyState === 1) {
@@ -198,6 +203,20 @@ function startTestServer() {
     },
     delayNextWelcomes(roomId, count) {
       delayedWelcomeCounts.set(roomId, count)
+    },
+    dropRoomSockets(roomId) {
+      const set = socketsByRoom.get(roomId)
+      if (!set) return
+      for (const ws of Array.from(set)) {
+        try {
+          ws.close(1011, "forced reconnect")
+        } catch {
+          // ignore
+        }
+      }
+    },
+    getHelloDeletedCounts(roomId) {
+      return helloDeletedCounts.get(roomId) ?? []
     },
   }
 }
@@ -633,7 +652,22 @@ try {
     await new Promise((r) => setTimeout(r, 200))
     assert.equal(room.getText(), "ok")
 
-    // Reload: returning client sends hello with 50,001 deleted IDs -> must reconnect cleanly!
+    // Force in-page WebSocket disconnect & reconnect so returning client sends ALL 50,001 deleted IDs!
+    server.dropRoomSockets(roomId)
+    await page.waitForFunction(() => document.querySelector(".dot.online") === null, undefined, {
+      timeout: 5_000,
+    })
+    await page.waitForFunction(() => document.querySelector(".dot.online") !== null, undefined, {
+      timeout: 15_000,
+    })
+    const helloCounts = server.getHelloDeletedCounts(roomId)
+    assert.ok(
+      helloCounts.some((c) => c >= 50_001),
+      `Expected returning client hello with >= 50,001 deleted IDs, got ${JSON.stringify(helloCounts)}`,
+    )
+    assert.equal(await ta.inputValue(), "ok")
+
+    // Reload also opens cleanly
     await page.reload()
     await page.waitForFunction(() => document.querySelector("textarea")?.value === "ok", undefined, {
       timeout: 15_000,
@@ -642,7 +676,168 @@ try {
       timeout: 15_000,
     })
     await ctx.close()
-    console.log("ok   browser test 8: room with 50,001 deleted IDs opened, edited, and reloaded cleanly")
+    console.log("ok   browser test 8: room with 50,001 deleted IDs reconnected (sending 50,001 IDs in hello) and reloaded cleanly")
+  }
+
+  // ── Test 9 (Wave 1.1 Fix #1): Late parent P + BC replacement X -> A + Tab A closes + Tab B appends B -> "PAB"! ──
+  {
+    const roomId = "browser-late-parent-bc"
+    const ctxC = await browser.newContext()
+    const pageC = await ctxC.newPage()
+    const sharedCtx = await browser.newContext()
+    const tabA = await sharedCtx.newPage()
+    const tabB = await sharedCtx.newPage()
+
+    // Hold Tab A's outgoing `ops` when `holdTabAOps` is true, and hold Tab B's incoming `ops` when `holdTabBIncoming` is true
+    let holdTabAOps = false
+    let holdTabBIncoming = false
+    const heldForTabB = []
+
+    await tabA.routeWebSocket(new RegExp(`/api/room/${roomId}/ws`), (ws) => {
+      const upstream = ws.connectToServer()
+      ws.onMessage((msg) => {
+        try {
+          const parsed = JSON.parse(String(msg))
+          if (holdTabAOps && parsed.type === "ops") return
+        } catch {
+          // ignore
+        }
+        upstream.send(msg)
+      })
+      upstream.onMessage((msg) => ws.send(msg))
+    })
+
+    await tabB.routeWebSocket(new RegExp(`/api/room/${roomId}/ws`), (ws) => {
+      const upstream = ws.connectToServer()
+      ws.onMessage((msg) => upstream.send(msg))
+      upstream.onMessage((msg) => {
+        try {
+          const parsed = JSON.parse(String(msg))
+          if (holdTabBIncoming && parsed.type === "ops") {
+            heldForTabB.push(() => ws.send(msg))
+            return
+          }
+        } catch {
+          // ignore
+        }
+        ws.send(msg)
+      })
+    })
+
+    await pageC.goto(`${baseUrl}/#${roomId}`)
+    await tabA.goto(`${baseUrl}/#${roomId}`)
+    await tabB.goto(`${baseUrl}/#${roomId}`)
+    await pageC.waitForFunction(() => document.body.innerText.includes("3 peers"))
+    await tabA.waitForFunction(() => document.querySelector(".dot.online") !== null)
+    await tabB.waitForFunction(() => document.querySelector(".dot.online") !== null)
+
+    // Seed "X" to all 3
+    const taC = pageC.locator("textarea")
+    const taA = tabA.locator("textarea")
+    const taB = tabB.locator("textarea")
+    await taC.focus()
+    await pageC.keyboard.type("X")
+    await tabA.waitForFunction(() => document.querySelector("textarea")?.value === "X")
+    await tabB.waitForFunction(() => document.querySelector("textarea")?.value === "X")
+
+    // Hold P from reaching Tab B over WS, and hold Tab A's subsequent upstream ops
+    holdTabBIncoming = true
+    await taC.focus()
+    await pageC.evaluate(() => document.querySelector("textarea").setSelectionRange(0, 0))
+    await pageC.keyboard.type("P")
+    await tabA.waitForFunction(() => document.querySelector("textarea")?.value === "PX")
+    assert.equal(await taB.inputValue(), "X")
+
+    // Tab A replaces "X" with "A" while upstream WS is held -> broadcasts [insert A (parent P), delete X] to Tab B -> closes!
+    holdTabAOps = true
+    await taA.focus()
+    await tabA.evaluate(() => document.querySelector("textarea").setSelectionRange(1, 2))
+    await tabA.keyboard.type("A")
+    assert.equal(await taA.inputValue(), "PA")
+    await new Promise((r) => setTimeout(r, 150))
+    // Tab B MUST have deferred the whole replacement (still "X", NOT ""!)
+    assert.equal(await taB.inputValue(), "X")
+    assert.equal(server.getRoom(roomId).getText(), "PX")
+    await tabA.close()
+
+    // Now release P to Tab B -> Tab B integrates P, drains [insert A, delete X] atomically, and forwards it!
+    holdTabBIncoming = false
+    for (const deliver of heldForTabB.splice(0)) deliver()
+    await tabB.waitForFunction(() => document.querySelector("textarea")?.value === "PA", undefined, {
+      timeout: 5_000,
+    })
+
+    // Tab B appends "B"
+    await taB.focus()
+    await tabB.evaluate(() => {
+      const el = document.querySelector("textarea")
+      el.setSelectionRange(el.value.length, el.value.length)
+    })
+    await tabB.keyboard.type("B")
+
+    // Server AND fresh reader MUST see "PAB" (never "P"!)
+    await pageC.waitForFunction(() => document.querySelector("textarea")?.value === "PAB", undefined, {
+      timeout: 5_000,
+    })
+    assert.equal(await taB.inputValue(), "PAB")
+    assert.equal(server.getRoom(roomId).getText(), "PAB")
+
+    await ctxC.close()
+    await sharedCtx.close()
+    console.log("ok   browser test 9: late-parent peer replacement deferred atomically and relayed before dependent 'B' -> 'PAB'")
+  }
+
+  // ── Test 10 (Wave 1.1 Fix #3): Native browser Undo after select-all preserves peer's deletion -> "ac" (never "abc") ──
+  {
+    const roomId = "browser-native-undo"
+    const ctxA = await browser.newContext()
+    const ctxB = await browser.newContext()
+    const pageA = await ctxA.newPage()
+    const pageB = await ctxB.newPage()
+
+    await pageA.goto(`${baseUrl}/#${roomId}`)
+    await pageB.goto(`${baseUrl}/#${roomId}`)
+    await pageA.waitForFunction(() => document.body.innerText.includes("2 peers"))
+
+    const taA = pageA.locator("textarea")
+    const taB = pageB.locator("textarea")
+    await taA.focus()
+    await pageA.keyboard.type("abc")
+    await pageB.waitForFunction(() => document.querySelector("textarea")?.value === "abc")
+
+    await pageA.keyboard.type("x")
+    await pageB.waitForFunction(() => document.querySelector("textarea")?.value === "abcx")
+
+    // Pause ops so Alice's native Undo and Bob's deletion of 'b' happen concurrently
+    server.pauseOps(roomId)
+
+    // Alice selects ALL [0, 4] and invokes browser native Undo (`document.execCommand("undo")`)
+    await taA.focus()
+    await pageA.evaluate(() => {
+      const el = document.querySelector("textarea")
+      el.setSelectionRange(0, el.value.length)
+      document.execCommand("undo")
+    })
+    assert.equal(await taA.inputValue(), "abc")
+
+    // Bob deletes 'b'
+    await taB.focus()
+    await pageB.evaluate(() => document.querySelector("textarea").setSelectionRange(2, 2))
+    await pageB.keyboard.press("Backspace")
+    assert.equal(await taB.inputValue(), "acx")
+
+    await server.resumeOps(roomId)
+    await pageA.waitForFunction(() => document.querySelector("textarea")?.value === "ac", undefined, {
+      timeout: 5_000,
+    })
+    await pageB.waitForFunction(() => document.querySelector("textarea")?.value === "ac", undefined, {
+      timeout: 5_000,
+    })
+    assert.equal(server.getRoom(roomId).getText(), "ac")
+
+    await ctxA.close()
+    await ctxB.close()
+    console.log("ok   browser test 10: native browser Undo after select-all preserved Bob's deletion -> 'ac'")
   }
 } finally {
   await browser.close()

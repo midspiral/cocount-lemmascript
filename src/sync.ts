@@ -83,7 +83,7 @@ export class RoomClient {
   private composing = false
   private deferredWelcome: SyncWelcomeMessage | null = null
   private deferredWsOps: FugueOp[] = []
-  private deferredBcOps: FugueOp[] = []
+  private deferredBcOps: FugueOp[][] = []
   private deferredRejects: SyncRejectedMessage[] = []
   private outboundChunks: FugueOp[][] = []
   private chunkInFlight = false
@@ -180,12 +180,14 @@ export class RoomClient {
     if (this.deferredWsOps.length > 0) {
       const ops = this.deferredWsOps
       this.deferredWsOps = []
-      this.applyRemoteWithHooks(() => this.sync.onRemoteOps(ops).applied > 0)
+      this.applyServerOps(ops)
     }
     if (this.deferredBcOps.length > 0) {
-      const ops = this.deferredBcOps
+      const batches = this.deferredBcOps
       this.deferredBcOps = []
-      this.applyBroadcastOps(ops)
+      for (const batch of batches) {
+        this.applyBroadcastOps(batch)
+      }
     }
     if (this.deferredRejects.length > 0) {
       const rejects = this.deferredRejects
@@ -215,6 +217,19 @@ export class RoomClient {
   private resetOutboundChunks(): void {
     this.outboundChunks = []
     this.chunkInFlight = false
+  }
+
+  private applyServerOps(ops: FugueOp[]): void {
+    if (ops.length === 0) return
+    let peerChunksToForward: FugueOp[][] = []
+    this.applyRemoteWithHooks(() => {
+      const res = this.sync.onRemoteOps(ops)
+      peerChunksToForward = res.peerChunks
+      return res.applied > 0
+    })
+    if (peerChunksToForward.length > 0) {
+      this.enqueueOutboundChunks(peerChunksToForward)
+    }
   }
 
   private applyBroadcastOps(ops: FugueOp[]): void {
@@ -275,7 +290,7 @@ export class RoomClient {
           allowLegacySurrogate: true,
         })
         if (ops && ops.length > 0) {
-          if (this.composing) this.deferredBcOps.push(...ops)
+          if (this.composing) this.deferredBcOps.push(ops)
           else this.applyBroadcastOps(ops)
         }
       } else if (msg.type === "sync-req") {
@@ -295,7 +310,7 @@ export class RoomClient {
           allowLegacySurrogate: true,
         })
         if (ops && ops.length > 0) {
-          if (this.composing) this.deferredBcOps.push(...ops)
+          if (this.composing) this.deferredBcOps.push(ops)
           else this.applyBroadcastOps(ops)
         }
       }
@@ -332,7 +347,7 @@ export class RoomClient {
     let welcomeRes: ReturnType<SyncClient["onWelcome"]> | null = null
     this.applyRemoteWithHooks(() => {
       welcomeRes = this.sync.onWelcome(msg)
-      return welcomeRes.mismatch === null && msg.delta.length > 0
+      return welcomeRes.mismatch === null
     })
     if (!welcomeRes) return
     const res = welcomeRes as ReturnType<SyncClient["onWelcome"]>
@@ -341,7 +356,7 @@ export class RoomClient {
       this.status = "offline"
       this.error = `Room identity mismatch (${res.mismatch.reason}).`
       this.callbacks.onError?.(this.error)
-      this.ws?.close(1008, res.mismatch.reason)
+      this.ws?.close()
       this.callbacks.onChange()
       return
     }
@@ -414,7 +429,7 @@ export class RoomClient {
           this.status = "offline"
           this.error = "Sync handshake failed: server welcome payload could not be parsed."
           this.callbacks.onError?.(this.error)
-          this.ws?.close(1008, "invalid welcome")
+          this.ws?.close()
           this.callbacks.onChange()
         }
         return
@@ -430,7 +445,7 @@ export class RoomClient {
         if (this.composing) {
           this.deferredWsOps.push(...msg.ops)
         } else {
-          this.applyRemoteWithHooks(() => this.sync.onRemoteOps(msg.ops).applied > 0)
+          this.applyServerOps(msg.ops)
         }
       } else if (msg.type === "ack") {
         this.chunkInFlight = false
