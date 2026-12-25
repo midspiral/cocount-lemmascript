@@ -1021,6 +1021,55 @@ try {
     await sharedCtx.close()
     console.log("ok   browser test 12: deferred peer replacement survived disconnect + reload before parent arrived -> 'PA'")
   }
+
+  // ── Test 13 (Wave 3): Collaborative Redo preserves peer's deletion ('ab' -> B deletes 'b' -> A Undo -> Redo -> 'a') ──
+  {
+    const roomId = "browser-collab-redo"
+    const ctxA = await browser.newContext()
+    const ctxB = await browser.newContext()
+    const pageA = await ctxA.newPage()
+    const pageB = await ctxB.newPage()
+
+    await pageA.goto(`${baseUrl}/#${roomId}`)
+    await pageB.goto(`${baseUrl}/#${roomId}`)
+    await pageA.waitForFunction(() => document.body.innerText.includes("2 peers"))
+
+    const taA = pageA.locator("textarea")
+    const taB = pageB.locator("textarea")
+    await taA.focus()
+    await pageA.keyboard.insertText("ab")
+    await pageB.waitForFunction(() => document.querySelector("textarea")?.value === "ab", undefined, {
+      timeout: 5_000,
+    })
+
+    // Bob deletes 'b' -> both see 'a'
+    await taB.focus()
+    await pageB.evaluate(() => document.querySelector("textarea").setSelectionRange(2, 2))
+    await pageB.keyboard.press("Backspace")
+    await pageA.waitForFunction(() => document.querySelector("textarea")?.value === "a", undefined, {
+      timeout: 5_000,
+    })
+
+    // Alice presses Cmd/Ctrl+Z (Undo) -> "", then Cmd/Ctrl+Shift+Z (Redo) -> MUST stay "a" (not "ab"!)
+    const mod = process.platform === "darwin" ? "Meta" : "Control"
+    await taA.focus()
+    await pageA.keyboard.press(`${mod}+KeyZ`)
+    await pageB.waitForFunction(() => document.querySelector("textarea")?.value === "", undefined, {
+      timeout: 5_000,
+    })
+
+    await pageA.keyboard.press(`${mod}+Shift+KeyZ`)
+    await pageB.waitForFunction(() => document.querySelector("textarea")?.value === "a", undefined, {
+      timeout: 5_000,
+    })
+    assert.equal(await taA.inputValue(), "a")
+    assert.equal(await taB.inputValue(), "a")
+    assert.equal(server.getRoom(roomId).getText(), "a")
+
+    await ctxA.close()
+    await ctxB.close()
+    console.log("ok   browser test 13: collaborative Redo preserved Bob's deletion of 'b' -> 'a'")
+  }
 } finally {
   await browser.close()
   await new Promise((res) => server.wss.close(res))
