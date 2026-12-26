@@ -15,7 +15,7 @@ import { createServer } from "node:http"
 import { extname, join, resolve } from "node:path"
 import { chromium } from "playwright-core"
 import { WebSocketServer } from "ws"
-import { FugueDoc, SyncRoom } from "fugue-lemmascript"
+import { encodePackedLog, FugueDoc, packLog, SyncRoom } from "fugue-lemmascript"
 import { COCOUNT_ROOM_OPTIONS, sanitizeRoomId } from "../shared/protocol.ts"
 
 const DIST_DIR = resolve("dist")
@@ -104,7 +104,12 @@ function startTestServer() {
       const processMessage = async (raw) => {
         if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return
         if (raw.type === "hello") {
-          const delCount = Array.isArray(raw.syncState?.deleted) ? raw.syncState.deleted.length : 0
+          const delCount = Array.isArray(raw.syncState?.deleted)
+            ? raw.syncState.deleted.reduce(
+                (sum, sp) => sum + (Array.isArray(sp) && typeof sp[2] === "number" ? sp[2] : 0),
+                0,
+              )
+            : 0
           const counts = helloDeletedCounts.get(roomId) ?? []
           counts.push(delCount)
           helloDeletedCounts.set(roomId, counts)
@@ -629,16 +634,18 @@ try {
     const del = seedDoc.delete(0, 50_001)
     room.connect("seeder")
     for (let i = 0; i < ins.length; i += 2_000) {
-      const r = room.handleOps("seeder", ins.slice(i, i + 2_000))
+      const r = room.handleOps("seeder", encodePackedLog(packLog(ins.slice(i, i + 2_000))))
       assert.equal(r.ok, true)
     }
     for (let i = 0; i < del.length; i += 2_000) {
-      const r = room.handleOps("seeder", del.slice(i, i + 2_000))
+      const r = room.handleOps("seeder", encodePackedLog(packLog(del.slice(i, i + 2_000))))
       assert.equal(r.ok, true)
     }
     room.disconnect("seeder")
     assert.equal(room.getText(), "")
-    assert.equal(room.getDoc().getSyncState().deleted.length, 50_001)
+    const delSpans = room.getDoc().getSyncState().deleted
+    assert.equal(delSpans.length, 1, "50,001 contiguous tombstones must compress to 1 wire span")
+    assert.equal(delSpans[0][2], 50_001)
 
     const ctx = await browser.newContext()
     const page = await ctx.newPage()
@@ -1203,6 +1210,56 @@ try {
 
     await ctx.close()
     console.log("ok   browser test 16: browser Back from New (#fresh) to /myroom-back-test switched editor back to ROOM_ONE")
+  }
+
+  // ── Test 17 (R4 v0.3): 200,000-character paste + delete persists in Chromium localStorage with ZERO QuotaExceededError ──
+  {
+    const roomId = "browser-r4-200k-storage"
+    const room = server.getRoom(roomId)
+    const seed = new FugueDoc(42)
+    seed.insert(0, "a".repeat(200_000))
+    seed.delete(0, 200_000)
+    seed.insert(0, "survived-200k")
+    const seeded = room.getDoc().applyPackedBatchChecked(seed.getPackedOpLog())
+    assert.equal(seeded.ok, true)
+
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+    await page.goto(`${baseUrl}/#${roomId}`)
+    await page.waitForFunction(
+      () => document.querySelector("textarea")?.value === "survived-200k",
+      undefined,
+      { timeout: 15_000 },
+    )
+    await page.waitForFunction(() => document.querySelector(".dot.online") !== null, undefined, {
+      timeout: 15_000,
+    })
+
+    // Verify ZERO storage quota banner and compact localStorage snapshot (< 250 KiB for 200k paste+delete!)
+    const { hasBanner, savedBytes } = await page.evaluate((id) => {
+      const saved = localStorage.getItem(`cocount:v3:room:${id}`) ?? ""
+      return {
+        hasBanner: document.querySelector(".notice-banner") !== null,
+        savedBytes: new TextEncoder().encode(saved).length,
+      }
+    }, roomId)
+    assert.equal(hasBanner, false, "v0.3 compressed snapshot must NOT trigger Chromium QuotaExceededError!")
+    assert.ok(savedBytes > 0 && savedBytes < 250 * 1024, `expected compact snapshot < 250 KiB, got ${savedBytes} B`)
+
+    // Reload from localStorage + reconnect -> exact state preserved!
+    await page.reload()
+    await page.waitForFunction(
+      () => document.querySelector("textarea")?.value === "survived-200k",
+      undefined,
+      { timeout: 15_000 },
+    )
+    await page.waitForFunction(() => document.querySelector(".dot.online") !== null, undefined, {
+      timeout: 15_000 },
+    )
+    await ctx.close()
+    console.log(
+      `ok   browser test 17: 200k paste+delete persisted in Chromium localStorage (${(savedBytes / 1024).toFixed(1)} KiB, zero QuotaExceededError) and reloaded cleanly`,
+    )
   }
 } finally {
   await browser.close()

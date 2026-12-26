@@ -6,7 +6,7 @@ import {
 } from "../shared/protocol.js"
 import {
   appendCocountBatchRows,
-  loadAndMigrateCocountRoom,
+  loadCocountRoom,
 } from "./storage.js"
 
 export interface Env {
@@ -27,7 +27,7 @@ export class CocountRoom extends DurableObject<Env> {
     if (this.room) return this.room
     if (!this.loading) {
       this.loading = (async () => {
-        const room = await loadAndMigrateCocountRoom(roomId, this.ctx.storage)
+        const room = await loadCocountRoom(roomId, this.ctx.storage)
 
         // Re-register any already-accepted hibernated WebSockets seamlessly on wakeup
         for (const ws of this.activeSockets()) {

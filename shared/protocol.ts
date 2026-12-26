@@ -1,45 +1,43 @@
 import {
   parseClientMessage,
-  parseFugueOp,
-  parseFugueOps,
+  parsePackedLog,
   parseServerMessage,
-  parseSyncState,
-  type FugueOp,
+  parseSpanSyncState,
   type SyncClientMessage,
   type SyncServerMessage,
   type SyncState,
+  type WirePackedOp,
 } from "fugue-lemmascript"
 
 export {
   parseClientMessage,
-  parseFugueOp,
-  parseFugueOps,
-  parseSyncState,
+  parsePackedLog,
+  parseSpanSyncState,
   type SyncClientMessage,
   type SyncServerMessage,
+  type WirePackedOp,
 }
 
 /** Shared `SyncRoom` limits used by both the Cloudflare Durable Object and tests. */
 export const COCOUNT_ROOM_OPTIONS = {
   maxNodes: 250_000,
   maxOpsPerMessage: 4_000,
-  allowLegacySurrogate: false,
 } as const
 
 export const COCOUNT_MAX_WIRE_OPS = 500_000
 export const COCOUNT_MAX_SYNC_STATE_ENTRIES = COCOUNT_ROOM_OPTIONS.maxNodes
 
-/** Cloudflare Durable Object -> Client messages (`fugue-lemmascript` sync + Cocount presence/errors). */
+/** Cloudflare Durable Object -> Client messages (`fugue-lemmascript` v3 sync + Cocount presence/errors). */
 export type CocountServerMessage =
   | SyncServerMessage
   | { type: "peers"; peers: number }
   | { type: "error"; message: string }
 
-/** Local same-browser BroadcastChannel messages (works offline across tabs in the same room). */
+/** Local same-browser BroadcastChannel messages (`v3` compressed runs & interval DVV). */
 export type TabMessage =
-  | { type: "ops"; roomId: string; from: number; ops: FugueOp[] }
+  | { type: "ops"; roomId: string; from: number; ops: WirePackedOp[] }
   | { type: "sync-req"; roomId: string; from: number; state: SyncState }
-  | { type: "sync-res"; roomId: string; from: number; to: number; ops: FugueOp[] }
+  | { type: "sync-res"; roomId: string; from: number; to: number; ops: WirePackedOp[] }
   | { type: "bye"; roomId: string; from: number }
 
 export function parseCocountClientMessage(raw: unknown): SyncClientMessage | null {

@@ -5,8 +5,12 @@ import {
   SyncClient,
   SyncRoom,
   applyTextDiff,
+  encodePackedLog,
   parseClientMessage,
-  type FugueOp,
+  parsePackedLog,
+  wirePackedLogLogicalLen,
+  type PackedOp,
+  type WirePackedOp,
 } from "fugue-lemmascript"
 import {
   OpTimeline,
@@ -22,10 +26,11 @@ import {
   parseCocountServerMessage,
   sanitizeRoomId,
 } from "../shared/protocol"
-import { RoomClient } from "../src/sync"
+import { RoomClient, storageKey } from "../src/sync"
 import {
-  LEGACY_KV_KEY,
-  loadAndMigrateCocountRoom,
+  COCOUNT_BATCHES_TABLE,
+  appendCocountBatchRows,
+  loadCocountRoom,
   type CocountRoomStorage,
 } from "../worker/storage"
 
@@ -111,15 +116,19 @@ test("SyncRoom supports DO hibernation/restart via batch rows, offline DVV recon
   let failNextSave = false
 
   const makeRoom = () =>
-    SyncRoom.fromOpBatches(
-      persistedBatchRows.map((raw) => JSON.parse(raw) as FugueOp[]),
+    SyncRoom.fromPackedBatches(
+      persistedBatchRows.map((raw) => {
+        const parsed = parsePackedLog(JSON.parse(raw))
+        assert.ok(parsed)
+        return parsed as PackedOp[]
+      }),
       { roomId: "abstract-room", ...COCOUNT_ROOM_OPTIONS },
     )
 
   const alice = new SyncClient({ roomId: "abstract-room" })
   const bob = new SyncClient({ roomId: "abstract-room" })
 
-  // 1. Alice writes in a fresh room and persists as a single batch row (1 write per message!)
+  // 1. Alice writes in a fresh room and persists as a single compressed batch row (1 write per message!)
   let room = makeRoom()
   room.connect("a1")
   const ha1 = room.handleHello("a1", alice.createHelloMessage())
@@ -128,10 +137,10 @@ test("SyncRoom supports DO hibernation/restart via batch rows, offline DVV recon
 
   const aEdit1 = alice.applyLocalText("Draft abstract for review.")
   const aRes1 = await room.handleOpsAsync("a1", aEdit1.opsToSend, async (batch) => {
-    persistedBatchRows.push(JSON.stringify(batch))
+    persistedBatchRows.push(JSON.stringify(encodePackedLog(batch)))
   })
   assert.equal(aRes1.ok, true)
-  if (aRes1.ok) alice.onAck(aRes1.ack.keys)
+  if (aRes1.ok) alice.onAck(aRes1.ack)
   assert.equal(persistedBatchRows.length, 1, "entire message must persist as ONE batch row")
   assert.equal(room.getText(), "Draft abstract for review.")
 
@@ -160,7 +169,7 @@ test("SyncRoom supports DO hibernation/restart via batch rows, offline DVV recon
       failNextSave = false
       throw new Error("SQLITE_FULL")
     }
-    persistedBatchRows.push(JSON.stringify(batch))
+    persistedBatchRows.push(JSON.stringify(encodePackedLog(batch)))
   })
   assert.equal(failedRes.ok, false)
   if (!failedRes.ok) assert.equal(failedRes.shouldCloseSocket, true)
@@ -178,11 +187,11 @@ test("SyncRoom supports DO hibernation/restart via batch rows, offline DVV recon
     const wa3 = alice.onWelcome(ha3.welcome)
     for (const chunk of wa3.chunks) {
       const ok = await room.handleOpsAsync("a3", chunk, async (batch) => {
-        persistedBatchRows.push(JSON.stringify(batch))
+        persistedBatchRows.push(JSON.stringify(encodePackedLog(batch)))
       })
       assert.equal(ok.ok, true)
       if (ok.ok) {
-        alice.onAck(ok.ack.keys)
+        alice.onAck(ok.ack)
         if (ok.broadcast) bob.onRemoteOps(ok.broadcast.ops)
       }
     }
@@ -195,11 +204,11 @@ test("SyncRoom supports DO hibernation/restart via batch rows, offline DVV recon
   const cps = buildHistoryCheckpoints(alice.getDoc().getOpLog())
   const restore = alice.applyLocalText(cps[0].text)
   const rRestore = await room.handleOpsAsync("a3", restore.opsToSend, async (batch) => {
-    persistedBatchRows.push(JSON.stringify(batch))
+    persistedBatchRows.push(JSON.stringify(encodePackedLog(batch)))
   })
   assert.equal(rRestore.ok, true)
   if (rRestore.ok) {
-    alice.onAck(rRestore.ack.keys)
+    alice.onAck(rRestore.ack)
     if (rRestore.broadcast) bob.onRemoteOps(rRestore.broadcast.ops)
   }
   assert.equal(alice.getText(), "")
@@ -373,8 +382,9 @@ test("SyncRoom & parseClientMessage reject malformed ops like object values and 
   )
 
   const alice = new SyncClient({ roomId: "validate-room" })
-  const emojiOps = alice.applyLocalText("hi 😀").ops
-  const res = room.handleOps("s1", emojiOps)
+  alice.applyLocalText("hi 😀")
+  const emojiWire = encodePackedLog(alice.getDoc().getPackedOpLog())
+  const res = room.handleOps("s1", emojiWire)
   assert.equal(res.ok, true)
   assert.equal(room.getText(), "hi 😀")
 })
@@ -526,18 +536,18 @@ test("RoomClient undoes and redoes a replaced selection in ONE atomic press (via
   }
 })
 
-test("RoomClient upgrades legacy v1 FugueDoc localStorage snapshot seamlessly & keeps dismissed storage warning dismissed", () => {
+test("RoomClient reloads v3 compressed SyncClient localStorage snapshot & keeps dismissed storage warning dismissed", () => {
   const origBC = globalThis.BroadcastChannel
   const origWS = globalThis.WebSocket
   const origLS = globalThis.localStorage
   ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = undefined
   ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = undefined
 
-  // 1. Legacy v1 FugueDoc.save() upgrade
+  // 1. Compressed v3 SyncClient.save() snapshot reload under fresh `cocount:v3:room:*` namespace
   const store = new Map<string, string>()
-  const legacyDoc = new FugueDoc(12345)
-  legacyDoc.insert(0, "legacy offline draft")
-  store.set("cocount:v1:room:legacy-room", legacyDoc.save())
+  const seed = new SyncClient({ roomId: "v3-room" })
+  seed.applyLocalText("v3 offline draft")
+  store.set(storageKey("v3-room"), seed.save())
 
   let failWrites = false
   ;(globalThis as unknown as { localStorage: unknown }).localStorage = {
@@ -550,28 +560,28 @@ test("RoomClient upgrades legacy v1 FugueDoc localStorage snapshot seamlessly & 
   }
 
   try {
-    const client = new RoomClient("legacy-room", { onChange: () => {} })
+    const client = new RoomClient("v3-room", { onChange: () => {} })
     const getWarning = (): string | null => client.storageWarning
-    assert.equal(client.doc.toString(), "legacy offline draft")
+    assert.equal(client.doc.toString(), "v3 offline draft")
 
     // 2. Quota failure shows banner once; after Dismiss it does NOT reappear on the next keystroke!
     failWrites = true
-    client.applyText("legacy offline draft!")
+    client.applyText("v3 offline draft!")
     assert.ok(getWarning()?.includes("storage"))
 
     client.clearNotice()
     assert.equal(getWarning(), null)
 
-    client.applyText("legacy offline draft!!")
+    client.applyText("v3 offline draft!!")
     assert.equal(getWarning(), null, "dismissed storage warning must stay dismissed")
 
     // If storage frees up later, warning resets so a future quota error warns again
     failWrites = false
-    client.applyText("legacy offline draft!!!")
+    client.applyText("v3 offline draft!!!")
     assert.equal(getWarning(), null)
 
     failWrites = true
-    client.applyText("legacy offline draft!!!!")
+    client.applyText("v3 offline draft!!!!")
     assert.ok(getWarning()?.includes("storage"))
 
     client.destroy()
@@ -582,42 +592,29 @@ test("RoomClient upgrades legacy v1 FugueDoc localStorage snapshot seamlessly & 
   }
 })
 
-test("Wave 2: CoCount KV migration propagates SQLite write failures, retries cleanly, and rejects unresolved pending ops", async () => {
-  const makeStorageDouble = (opts: { failInsertOnce?: boolean; failDeleteOnce?: boolean } = {}) => {
-    const kv = new Map<string, unknown>()
+test("v0.3 R4: CoCount packed SQLite storage persists compact runs, fails closed on corrupt rows, and reloads 250k history", async () => {
+  const makeStorageDouble = (opts: { failInsertOnce?: boolean } = {}) => {
     const batches: string[] = []
     let failInsert = Boolean(opts.failInsertOnce)
-    let failDelete = Boolean(opts.failDeleteOnce)
 
     const storage: CocountRoomStorage = {
       sql: {
         exec(query: string, ...bindings: unknown[]) {
           const q = query.trim()
           if (q.startsWith("CREATE TABLE")) return { toArray: () => [] }
-          if (q.includes("sqlite_master")) return { toArray: () => [] }
-          if (q.startsWith("SELECT ops_json FROM fugue_batches")) {
+          if (q.startsWith(`SELECT ops_json FROM ${COCOUNT_BATCHES_TABLE}`)) {
             return { toArray: () => batches.map((ops_json) => ({ ops_json })) }
           }
-          if (q.startsWith("INSERT INTO fugue_batches")) {
+          if (q.startsWith(`INSERT INTO ${COCOUNT_BATCHES_TABLE}`)) {
             if (failInsert) {
               failInsert = false
-              throw new Error("SQLITE_BUSY: simulated migration write failure")
+              throw new Error("SQLITE_BUSY: simulated write failure")
             }
             batches.push(String(bindings[0]))
             return { toArray: () => [] }
           }
           throw new Error(`Unexpected SQL in test double: ${q}`)
         },
-      },
-      async get<T>(key: string): Promise<T | undefined> {
-        return kv.get(key) as T | undefined
-      },
-      async delete(key: string): Promise<boolean> {
-        if (failDelete) {
-          failDelete = false
-          throw new Error("simulated KV delete failure")
-        }
-        return kv.delete(key)
       },
       transactionSync<T>(closure: () => T): T {
         const snapshotLen = batches.length
@@ -629,121 +626,49 @@ test("Wave 2: CoCount KV migration propagates SQLite write failures, retries cle
         }
       },
     }
-    return { storage, kv, batches }
+    return { storage, batches }
   }
 
-  // 1. Failed SQLite insert MUST reject (never open empty writable room!), keep KV intact, and succeed on retry!
+  // 1. Atomic write failure leaves zero partial rows; retry persists and reloads cleanly
   {
-    const { storage, kv, batches } = makeStorageDouble({ failInsertOnce: true })
-    const legacy = new FugueDoc(7)
-    legacy.insert(0, "Legacy CoCount draft!")
-    kv.set(LEGACY_KV_KEY, legacy.save())
+    const { storage, batches } = makeStorageDouble({ failInsertOnce: true })
+    const doc = new FugueDoc(7)
+    doc.insert(0, "Packed CoCount v3 draft!")
+    const packed = doc.getPackedOpLog()
 
-    await assert.rejects(
-      () => loadAndMigrateCocountRoom("migrate-retry-room", storage),
-      /SQLITE_BUSY/,
-    )
-    assert.equal(batches.length, 0, "Failed transaction must leave zero partial SQLite rows")
-    assert.ok(kv.has(LEGACY_KV_KEY), "Legacy KV snapshot MUST be retained after failed SQLite insert")
+    assert.throws(() => appendCocountBatchRows(storage, packed), /SQLITE_BUSY/)
+    assert.equal(batches.length, 0)
 
-    // Retry once transient error clears -> migrates cleanly and deletes legacy KV!
-    const room = await loadAndMigrateCocountRoom("migrate-retry-room", storage)
-    assert.equal(room.getText(), "Legacy CoCount draft!")
+    appendCocountBatchRows(storage, packed)
     assert.equal(batches.length, 1)
-    assert.equal(kv.has(LEGACY_KV_KEY), false)
+    const room = await loadCocountRoom("packed-v3-room", storage)
+    assert.equal(room.getText(), "Packed CoCount v3 draft!")
   }
 
-  // 2. Crash between SQLite commit and KV delete recovers on next load without duplicating batch rows!
+  // 2. Corrupt row or non-causal history fails closed (never silently opens empty)
   {
-    const { storage, kv, batches } = makeStorageDouble({ failDeleteOnce: true })
-    const legacy = new FugueDoc(8)
-    legacy.insert(0, "Crash before KV delete")
-    kv.set(LEGACY_KV_KEY, legacy.save())
+    const { storage, batches } = makeStorageDouble()
+    batches.push("{not valid json")
+    await assert.rejects(() => loadCocountRoom("corrupt-room", storage))
+  }
+  {
+    const { storage, batches } = makeStorageDouble()
+    batches.push(JSON.stringify([["i", 2, 1, 99, 1, "r", "x"]]))
+    await assert.rejects(() => loadCocountRoom("orphan-room", storage))
+  }
 
-    await assert.rejects(
-      () => loadAndMigrateCocountRoom("migrate-crash-room", storage),
-      /simulated KV delete failure/,
-    )
+  // 3. 200k paste + delete persists in compact packed rows and reloads cleanly
+  {
+    const { storage, batches } = makeStorageDouble()
+    const doc = new FugueDoc(11)
+    doc.insert(0, "a".repeat(200_000))
+    doc.delete(0, 200_000)
+    appendCocountBatchRows(storage, doc.getPackedOpLog())
     assert.equal(batches.length, 1)
-    assert.ok(kv.has(LEGACY_KV_KEY))
-
-    const room = await loadAndMigrateCocountRoom("migrate-crash-room", storage)
-    assert.equal(room.getText(), "Crash before KV delete")
-    assert.equal(batches.length, 1, "Must not duplicate already-migrated SQLite batch rows")
-    assert.equal(kv.has(LEGACY_KV_KEY), false)
-  }
-
-  // 3. Valid JSON KV snapshot with an unresolved missing parent MUST reject and retain the KV snapshot!
-  {
-    const { storage, kv, batches } = makeStorageDouble()
-    const orphanSnapshot = JSON.stringify({
-      version: 1,
-      replicaId: 2,
-      counter: 1,
-      ops: [
-        {
-          tag: "insert",
-          id: { replica: 2, counter: 1 },
-          parent: { replica: 99, counter: 1 },
-          side: "right",
-          value: "x",
-        },
-      ],
-      pending: [],
-    })
-    kv.set(LEGACY_KV_KEY, orphanSnapshot)
-
-    await assert.rejects(
-      () => loadAndMigrateCocountRoom("migrate-orphan-room", storage),
-      /unresolved pending/,
-    )
-    assert.equal(batches.length, 0)
-    assert.equal(kv.get(LEGACY_KV_KEY), orphanSnapshot, "Unresolved KV snapshot MUST remain intact")
-  }
-
-  // 4. Corrupt JSON KV snapshot MUST reject and retain the KV snapshot!
-  {
-    const { storage, kv, batches } = makeStorageDouble()
-    kv.set(LEGACY_KV_KEY, "{not valid json")
-    await assert.rejects(() => loadAndMigrateCocountRoom("migrate-corrupt-room", storage))
-    assert.equal(batches.length, 0)
-    assert.equal(kv.get(LEGACY_KV_KEY), "{not valid json")
-  }
-
-  // 5. Wave 2 follow-up: conflicting insert with same ID in SQLite vs KV MUST reject and keep BOTH intact!
-  {
-    const { storage, kv, batches } = makeStorageDouble()
-    const legacy = new FugueDoc(77)
-    legacy.insert(0, "A")
-    const legacySaved = legacy.save()
-    kv.set(LEGACY_KV_KEY, legacySaved)
-    const conflicting = JSON.stringify(new FugueDoc(77).insert(0, "X"))
-    batches.push(conflicting)
-
-    await assert.rejects(
-      () => loadAndMigrateCocountRoom("migrate-conflict-room", storage),
-      /conflicts with stored operations/,
-    )
-    assert.equal(kv.get(LEGACY_KV_KEY), legacySaved)
-    assert.deepEqual(batches, [conflicting])
-  }
-
-  // 6. Wave 2 follow-up: malformed legacy op (e.g. multi-char value "AB") MUST reject before writing SQLite!
-  {
-    const { storage, kv, batches } = makeStorageDouble()
-    const legacy = new FugueDoc(77)
-    legacy.insert(0, "A")
-    const parsed = JSON.parse(legacy.save()) as { ops: Array<{ value?: string }> }
-    parsed.ops[0].value = "AB"
-    const malformed = JSON.stringify(parsed)
-    kv.set(LEGACY_KV_KEY, malformed)
-
-    await assert.rejects(
-      () => loadAndMigrateCocountRoom("migrate-malformed-op-room", storage),
-      /Corrupt operation in legacy KV snapshot/,
-    )
-    assert.equal(kv.get(LEGACY_KV_KEY), malformed)
-    assert.equal(batches.length, 0)
+    assert.ok(Buffer.byteLength(batches[0], "utf8") < 250 * 1024)
+    const room = await loadCocountRoom("scale-200k-room", storage)
+    assert.equal(room.getText(), "")
+    assert.equal(room.getNodeCount(), 200_001)
   }
 })
 
@@ -831,7 +756,16 @@ test("Batch B: RoomClient coalesces queued keystrokes, reports syncing while una
 
     const opsFramesAfterAck = sentFrames.filter((f) => f.wsIndex === 0 && f.msg.type === "ops")
     assert.equal(opsFramesAfterAck.length, 2, "remaining 19 queued keystrokes must coalesce into 1 batch")
-    assert.equal((opsFramesAfterAck[1].msg.ops as unknown[]).length, 19)
+    assert.equal(
+      wirePackedLogLogicalLen(opsFramesAfterAck[1].msg.ops as WirePackedOp[]),
+      19,
+      "coalesced v3 wire batch must encode all 19 logical inserts",
+    )
+    assert.equal(
+      (opsFramesAfterAck[1].msg.ops as unknown[]).length,
+      1,
+      "19 sequential keystrokes must compress into 1 insertRun tuple",
+    )
     assert.equal(client.displayStatus, "syncing")
 
     // Do NOT ack batch #2 -> ack timeout (60ms) MUST close the hung socket!

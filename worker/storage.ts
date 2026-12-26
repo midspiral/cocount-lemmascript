@@ -1,159 +1,71 @@
 import {
-  FugueDoc,
   SyncRoom,
-  chunkOps,
-  parseFugueOp,
-  parseFugueOps,
-  type FugueOp,
+  encodePackedLog,
+  parsePackedLog,
+  type PackedOp,
 } from "fugue-lemmascript"
-import { COCOUNT_ROOM_OPTIONS } from "../shared/protocol.js"
+import { COCOUNT_MAX_WIRE_OPS, COCOUNT_ROOM_OPTIONS } from "../shared/protocol.js"
 
-export const LEGACY_KV_KEY = "fugue_doc_v1"
-export const BATCH_ROW_CHUNK_SIZE = 2_000
+/** Fresh `v0.3` SQLite table storing compact `WirePackedOp[]` RLE batches (clean break, no legacy migration). */
+export const COCOUNT_BATCHES_TABLE = "fugue_packed_batches_v3"
+export const BATCH_ROW_MAX_RUNS = 2_000
 
 export interface CocountRoomStorage {
   sql: {
     exec(query: string, ...bindings: unknown[]): { toArray(): unknown[] }
   }
-  get<T = unknown>(key: string): Promise<T | undefined>
-  delete(key: string): Promise<boolean>
   transactionSync<T>(closure: () => T): T
 }
 
 export function ensureCocountSchema(storage: CocountRoomStorage): void {
-  // Store one row per persisted op batch WITHOUT AUTOINCREMENT (1 SQLite row write per message,
-  // avoiding both per-op write amplification and sqlite_sequence overhead on the Free plan).
   storage.sql.exec(`
-    CREATE TABLE IF NOT EXISTS fugue_batches (
+    CREATE TABLE IF NOT EXISTS ${COCOUNT_BATCHES_TABLE} (
       seq INTEGER PRIMARY KEY,
       ops_json TEXT NOT NULL
     )
   `)
 }
 
-export function appendCocountBatchRows(storage: CocountRoomStorage, ops: FugueOp[]): void {
+export function appendCocountBatchRows(storage: CocountRoomStorage, ops: PackedOp[]): void {
   if (ops.length === 0) return
   ensureCocountSchema(storage)
-  const chunks = chunkOps(ops, BATCH_ROW_CHUNK_SIZE)
   storage.transactionSync(() => {
-    for (const batch of chunks) {
+    for (let i = 0; i < ops.length; i += BATCH_ROW_MAX_RUNS) {
+      const slice = ops.slice(i, i + BATCH_ROW_MAX_RUNS)
       storage.sql.exec(
-        "INSERT INTO fugue_batches (ops_json) VALUES (?)",
-        JSON.stringify(batch),
+        `INSERT INTO ${COCOUNT_BATCHES_TABLE} (ops_json) VALUES (?)`,
+        JSON.stringify(encodePackedLog(slice)),
       )
     }
   })
 }
 
-function hasLegacyOpsTable(storage: CocountRoomStorage): boolean {
-  const rows = storage.sql
-    .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'fugue_ops'")
-    .toArray()
-  return rows.length > 0
-}
-
 /**
- * Load a CoCount room from durable SQLite storage, performing a crash-safe one-time
- * migration from the legacy single-key KV snapshot (`fugue_doc_v1`) when present.
- *
- * Never swallows migration parse, unresolved-pending, or SQLite write failures into
- * an empty writable room: callers must retry loading before accepting any new edits so
- * a subsequent write can never shadow or hide the legacy KV document.
+ * Load a CoCount room from durable `v0.3` SQLite storage (`fugue_packed_batches_v3`).
+ * Propagates any parse or history integrity failure so a corrupt or unreadable room
+ * never silently opens empty and shadows stored data.
  */
-export async function loadAndMigrateCocountRoom(
+export async function loadCocountRoom(
   roomId: string,
   storage: CocountRoomStorage,
 ): Promise<SyncRoom> {
   ensureCocountSchema(storage)
-  const batches: FugueOp[][] = []
+  const batches: PackedOp[][] = []
 
-  // 1. Backward compatibility: read any legacy row-per-op `fugue_ops` rows first
-  if (hasLegacyOpsTable(storage)) {
-    const legacyRows = storage.sql
-      .exec("SELECT op_json FROM fugue_ops ORDER BY seq ASC")
-      .toArray() as Array<{ op_json: string }>
-    const legacyOps: FugueOp[] = []
-    for (const row of legacyRows) {
-      const op = parseFugueOp(JSON.parse(String(row.op_json)), {
-        allowLegacySurrogate: true,
-      })
-      if (!op) {
-        throw new Error("Corrupt fugue_ops row in SQLite storage")
-      }
-      legacyOps.push(op)
-    }
-    if (legacyOps.length > 0) batches.push(legacyOps)
-  }
-
-  // 2. Read current row-per-batch `fugue_batches` rows
   const batchRows = storage.sql
-    .exec("SELECT ops_json FROM fugue_batches ORDER BY seq ASC")
+    .exec(`SELECT ops_json FROM ${COCOUNT_BATCHES_TABLE} ORDER BY seq ASC`)
     .toArray() as Array<{ ops_json: string }>
   for (const row of batchRows) {
-    const ops = parseFugueOps(JSON.parse(String(row.ops_json)), {
-      maxOps: 500_000,
-      allowLegacySurrogate: true,
+    const packed = parsePackedLog(JSON.parse(String(row.ops_json)), {
+      maxOps: COCOUNT_MAX_WIRE_OPS,
     })
-    if (!ops) {
-      throw new Error("Corrupt fugue_batches row in SQLite storage")
+    if (!packed) {
+      throw new Error(`Corrupt ${COCOUNT_BATCHES_TABLE} row in SQLite storage`)
     }
-    if (ops.length > 0) batches.push(ops)
+    if (packed.length > 0) batches.push(packed)
   }
 
-  // 3. Crash-safe one-time migration from legacy single-value KV snapshot if present
-  const legacySaved = await storage.get<string>(LEGACY_KV_KEY)
-  if (legacySaved !== undefined) {
-    if (typeof legacySaved !== "string") {
-      throw new Error("Corrupt legacy KV snapshot in durable storage")
-    }
-    const legacyDoc = FugueDoc.load(legacySaved, 1)
-    if (legacyDoc.pendingCount > 0) {
-      throw new Error(
-        `Legacy KV snapshot has ${legacyDoc.pendingCount} unresolved pending operation(s)`,
-      )
-    }
-    // The migrated log must pass the same validation on the next SQLite load.
-    const opLog = parseFugueOps(legacyDoc.getOpLog(), {
-      maxOps: 500_000,
-      allowLegacySurrogate: true,
-    })
-    if (!opLog) throw new Error("Corrupt operation in legacy KV snapshot")
-    let opsToWrite: FugueOp[] = []
-    if (batches.length === 0) {
-      opsToWrite = opLog
-    } else if (opLog.length > 0) {
-      // Recovery if a prior migration committed SQLite rows but crashed before deleting KV
-      const existingRoom = SyncRoom.fromOpBatches(batches, {
-        roomId,
-        ...COCOUNT_ROOM_OPTIONS,
-      })
-      // Check the contents of shared insert IDs before discarding the KV copy.
-      const checked = existingRoom.getDoc().applyBatchChecked(opLog)
-      if (!checked.ok) throw new Error("Legacy KV snapshot conflicts with stored operations")
-      opsToWrite = checked.applied
-    }
-
-    const candidateBatches = opsToWrite.length > 0 ? [...batches, opsToWrite] : batches
-    const migratedRoom = SyncRoom.fromOpBatches(candidateBatches, {
-      roomId,
-      ...COCOUNT_ROOM_OPTIONS,
-    })
-    if (migratedRoom.getDoc().pendingCount > 0) {
-      throw new Error(
-        `Migrated room left ${migratedRoom.getDoc().pendingCount} unresolved pending operation(s)`,
-      )
-    }
-
-    // Write to SQLite BEFORE deleting the legacy KV key; propagate any write failure
-    // so the room never opens empty and shadows the KV document on subsequent loads.
-    if (opsToWrite.length > 0) {
-      appendCocountBatchRows(storage, opsToWrite)
-    }
-    await storage.delete(LEGACY_KV_KEY)
-    return migratedRoom
-  }
-
-  const room = SyncRoom.fromOpBatches(batches, {
+  const room = SyncRoom.fromPackedBatches(batches, {
     roomId,
     ...COCOUNT_ROOM_OPTIONS,
   })

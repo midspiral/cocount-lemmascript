@@ -293,8 +293,7 @@ export default function App() {
   const displayText = composingText ?? text
   const words = countWords(displayText)
   const chars = countChars(displayText)
-  const opLog = client ? client.doc.getOpLog() : []
-  const opCount = opLog.length
+  const opCount = client ? client.doc.getOpLogLength() : 0
 
   // Restore anchored cursor/selection cleanly after remote CRDT edits or local undo/redo render
   useLayoutEffect(() => {
@@ -331,8 +330,8 @@ export default function App() {
 
   // Build fast random-access OpTimeline lazily only when Diff mode is open
   const timeline = useMemo(() => {
-    if (!historyOpen) return null
-    return new OpTimeline(opLog)
+    if (!historyOpen || !client) return null
+    return new OpTimeline(client.doc.getOpLog())
   }, [historyOpen, opCount, roomId])
 
   const maxOp = timeline ? timeline.opCount : 0
@@ -353,7 +352,7 @@ export default function App() {
 
   function openHistory() {
     if (!client) return
-    const total = client.doc.getOpLog().length
+    const total = client.doc.getOpLogLength()
     setFromIdx(0)
     setToIdx(total)
     setHistoryOpen(true)

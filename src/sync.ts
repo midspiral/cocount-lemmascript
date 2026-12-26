@@ -2,14 +2,18 @@ import {
   FugueDoc,
   SyncClient,
   coalesceNextWireBatch,
-  parseFugueOps,
-  parseSyncState,
+  encodePackedLog,
+  packLog,
+  parsePackedLog,
+  parseSpanSyncState,
+  unpackLog,
   type CursorAnchor,
   type FugueOp,
   type SyncClientMessage,
   type SyncRejectedMessage,
   type SyncWelcomeMessage,
   type TextEditHint,
+  type WirePackedOp,
 } from "fugue-lemmascript"
 import {
   COCOUNT_MAX_SYNC_STATE_ENTRIES,
@@ -43,8 +47,9 @@ const INITIAL_RECONNECT_DELAY_MS = 500
 const MAX_RECONNECT_DELAY_MS = 15_000
 const DEFAULT_ACK_TIMEOUT_MS = 12_000
 
-function storageKey(roomId: string): string {
-  return `cocount:v1:room:${roomId}`
+/** Fresh `v0.3` localStorage namespace for compressed `SyncClient` version-6 snapshots. */
+export function storageKey(roomId: string): string {
+  return `cocount:v3:room:${roomId}`
 }
 
 function loadSyncClientForRoom(roomId: string): SyncClient {
@@ -54,18 +59,8 @@ function loadSyncClientForRoom(roomId: string): SyncClient {
   const saved = localStorage.getItem(storageKey(roomId))
   if (!saved) return new SyncClient({ roomId })
 
-  // 1. Current `SyncClient` v5 snapshot (preserves roomId, unacked ops, and rejectedRecoveryText)
   try {
-    return SyncClient.load(saved, { roomId })
-  } catch {
-    // Fall through to check legacy v1 FugueDoc snapshot
-  }
-
-  // 2. Seamless one-time upgrade from legacy v1 `FugueDoc.save()` localStorage snapshot
-  try {
-    const legacy = FugueDoc.load(saved, 1)
-    const opLog = legacy.getOpLog()
-    return new SyncClient({ roomId, committedOps: [], unsyncedOps: opLog })
+    return SyncClient.load(saved, { roomId, maxOps: COCOUNT_MAX_WIRE_OPS })
   } catch {
     return new SyncClient({ roomId })
   }
@@ -87,10 +82,10 @@ export class RoomClient {
   private closed = false
   private composing = false
   private deferredWelcome: SyncWelcomeMessage | null = null
-  private deferredWsOps: FugueOp[] = []
+  private deferredWsOps: WirePackedOp[][] = []
   private deferredBcOps: FugueOp[][] = []
   private deferredRejects: SyncRejectedMessage[] = []
-  private outboundChunks: FugueOp[][] = []
+  private outboundChunks: WirePackedOp[][] = []
   private chunkInFlight = false
   private ackTimer: ReturnType<typeof setTimeout> | null = null
   private readonly ackTimeoutMs: number
@@ -195,9 +190,11 @@ export class RoomClient {
       this.handleWelcome(msg)
     }
     if (this.deferredWsOps.length > 0) {
-      const ops = this.deferredWsOps
+      const batches = this.deferredWsOps
       this.deferredWsOps = []
-      this.applyServerOps(ops)
+      for (const ops of batches) {
+        this.applyServerOps(ops)
+      }
     }
     if (this.deferredBcOps.length > 0) {
       const batches = this.deferredBcOps
@@ -237,7 +234,7 @@ export class RoomClient {
     }, this.ackTimeoutMs)
   }
 
-  private enqueueOutboundChunks(chunks: FugueOp[][]): void {
+  private enqueueOutboundChunks(chunks: WirePackedOp[][]): void {
     if (chunks.length === 0) return
     for (const chunk of chunks) {
       if (chunk.length > 0) this.outboundChunks.push(chunk)
@@ -262,9 +259,9 @@ export class RoomClient {
     this.chunkInFlight = false
   }
 
-  private applyServerOps(ops: FugueOp[]): void {
+  private applyServerOps(ops: WirePackedOp[]): void {
     if (ops.length === 0) return
-    let peerChunksToForward: FugueOp[][] = []
+    let peerChunksToForward: WirePackedOp[][] = []
     this.applyRemoteWithHooks(() => {
       const res = this.sync.onRemoteOps(ops)
       peerChunksToForward = res.peerChunks
@@ -277,7 +274,7 @@ export class RoomClient {
 
   private applyBroadcastOps(ops: FugueOp[]): void {
     if (ops.length === 0) return
-    let chunksToForward: FugueOp[][] = []
+    let chunksToForward: WirePackedOp[][] = []
     this.applyRemoteWithHooks(() => {
       const res = this.sync.applyLocalPeerOps(this.roomId, ops)
       chunksToForward = res.chunks
@@ -303,7 +300,7 @@ export class RoomClient {
 
   private setupBroadcastChannel(): void {
     if (typeof BroadcastChannel === "undefined") return
-    const bc = new BroadcastChannel(`cocount-v1-${this.roomId}`)
+    const bc = new BroadcastChannel(`cocount-v3-${this.roomId}`)
     this.bc = bc
 
     bc.onmessage = (ev: MessageEvent<TabMessage>) => {
@@ -328,31 +325,30 @@ export class RoomClient {
       this.updatePeerCount()
 
       if (msg.type === "ops") {
-        const ops = parseFugueOps(msg.ops, {
-          maxOps: COCOUNT_MAX_WIRE_OPS,
-          allowLegacySurrogate: true,
-        })
-        if (ops && ops.length > 0) {
+        const packed = parsePackedLog(msg.ops, { maxOps: COCOUNT_MAX_WIRE_OPS })
+        if (packed && packed.length > 0) {
+          const ops = unpackLog(packed)
           if (this.composing) this.deferredBcOps.push(ops)
           else this.applyBroadcastOps(ops)
         }
       } else if (msg.type === "sync-req") {
-        const state = parseSyncState(msg.state, COCOUNT_MAX_SYNC_STATE_ENTRIES)
+        const state = parseSpanSyncState(msg.state, {
+          maxEntries: COCOUNT_MAX_SYNC_STATE_ENTRIES,
+          maxLogicalIds: COCOUNT_MAX_SYNC_STATE_ENTRIES,
+        })
         if (!state) return
-        const delta = this.doc.exportDelta(state)
+        const packedDelta = this.doc.exportPackedDelta(state)
         bc.postMessage({
           type: "sync-res",
           roomId: this.roomId,
           from: this.sync.getReplicaId(),
           to: msg.from,
-          ops: delta,
+          ops: encodePackedLog(packedDelta),
         } satisfies TabMessage)
       } else if (msg.type === "sync-res" && msg.to === this.sync.getReplicaId()) {
-        const ops = parseFugueOps(msg.ops, {
-          maxOps: COCOUNT_MAX_WIRE_OPS,
-          allowLegacySurrogate: true,
-        })
-        if (ops && ops.length > 0) {
+        const packed = parsePackedLog(msg.ops, { maxOps: COCOUNT_MAX_WIRE_OPS })
+        if (packed && packed.length > 0) {
+          const ops = unpackLog(packed)
           if (this.composing) this.deferredBcOps.push(ops)
           else this.applyBroadcastOps(ops)
         }
@@ -490,16 +486,14 @@ export class RoomClient {
         }
       } else if (msg.type === "ops") {
         if (this.composing) {
-          for (let i = 0; i < msg.ops.length; i++) {
-            this.deferredWsOps.push(msg.ops[i])
-          }
+          if (msg.ops.length > 0) this.deferredWsOps.push(msg.ops)
         } else {
           this.applyServerOps(msg.ops)
         }
       } else if (msg.type === "ack") {
         this.clearAckTimeout()
         this.chunkInFlight = false
-        const ackRes = this.sync.onAck(msg.keys)
+        const ackRes = this.sync.onAck(msg)
         if (ackRes.needsResync) {
           this.resetOutboundChunks()
           this.sendWs(this.sync.createHelloMessage())
@@ -561,17 +555,23 @@ export class RoomClient {
     }, delay)
   }
 
-  private emitLocalResult(res: { ops: FugueOp[]; chunks: FugueOp[][] }): void {
+  private emitLocalResult(res: {
+    ops: FugueOp[]
+    opsToSend: WirePackedOp[]
+    chunks: WirePackedOp[][]
+  }): void {
     if (res.ops.length === 0) return
     if (this.sync.isConnected()) {
       this.enqueueOutboundChunks(res.chunks)
     }
     if (this.bc) {
+      const wireOps =
+        res.opsToSend.length > 0 ? res.opsToSend : encodePackedLog(packLog(res.ops))
       this.bc.postMessage({
         type: "ops",
         roomId: this.roomId,
         from: this.sync.getReplicaId(),
-        ops: res.ops,
+        ops: wireOps,
       } satisfies TabMessage)
     }
   }
