@@ -17,7 +17,7 @@
     "verify:all": "npm run build && npm test && npm run test:browser && npm run check:worker"
   },
   "dependencies": {
-    "fugue-lemmascript": "github:midspiral/fugue-lemmascript#rle",
+    "fugue-lemmascript": "github:midspiral/fugue-lemmascript#v0.3.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },
