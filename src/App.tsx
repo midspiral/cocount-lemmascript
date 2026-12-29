@@ -11,9 +11,27 @@ type Theme = "light" | "dark"
 type Monaco = typeof import("./monaco")
 
 function initialEditor(): "basic" | "loading" {
-  const choice = new URLSearchParams(window.location.search).get("editor")
-  if (choice === "monaco") return "loading"
-  return choice === "basic" || matchMedia("(pointer: coarse)").matches ? "basic" : "loading"
+  return new URLSearchParams(window.location.search).get("editor") === "basic" ? "basic" : "loading"
+}
+
+function initialLanguage(mode: Monaco, roomId: string) {
+  const params = new URLSearchParams(window.location.search)
+  const preset = mode.resolveLanguage(params.get("lang") ?? params.get("language"))
+  if (preset) return preset
+  try {
+    return mode.resolveLanguage(localStorage.getItem(`cocode:language:${roomId}`))
+  } catch {
+    // Language presets also work with browser storage disabled.
+    return undefined
+  }
+}
+
+function roomUrl(language?: string) {
+  const url = new URL(window.location.href)
+  url.searchParams.delete("language")
+  if (language) url.searchParams.set("lang", language)
+  else url.searchParams.delete("lang")
+  return url
 }
 
 const icons = {
@@ -320,17 +338,14 @@ export default function App() {
 
   useEffect(() => {
     if (typeof mode === "string" || !monacoHost.current || !clientRef.current) return
-    const binding = mode.mountMonaco(monacoHost.current, clientRef.current, setCaret, theme)
+    const preset = initialLanguage(mode, roomId)
+    const id = preset ?? "plaintext"
+    const binding = mode.mountMonaco(monacoHost.current, clientRef.current, setCaret, theme, id)
     monacoRef.current = binding
-    let id = "plaintext"
-    try {
-      const saved = localStorage.getItem(`cocode:language:${roomId}`)
-      if (saved && mode.languageOptions.some(option => option.id === saved)) id = saved
-    } catch {
-      // A room can be edited even if local preferences are unavailable.
-    }
-    binding.setLanguage(id)
     setLanguage(id)
+    // Keep the address bar and Copy link in sync without adding a history entry.
+    const url = roomUrl(preset)
+    if (url.href !== window.location.href) window.history.replaceState(null, "", url)
     return () => {
       monacoRef.current = null
       binding.dispose()
@@ -340,6 +355,7 @@ export default function App() {
   function changeLanguage(id: string) {
     monacoRef.current?.setLanguage(id)
     setLanguage(id)
+    window.history.replaceState(null, "", roomUrl(id))
     try {
       localStorage.setItem(`cocode:language:${roomId}`, id)
     } catch {
@@ -446,7 +462,9 @@ export default function App() {
 
   function handleNewRoom() {
     const fresh = generateRoomId()
-    window.location.hash = `#${fresh}`
+    const url = roomUrl()
+    url.hash = fresh
+    window.history.pushState(null, "", url)
     setRoomId(fresh)
   }
 
@@ -764,7 +782,7 @@ export default function App() {
                 <select
                   className="language-picker"
                   aria-label="Language"
-                  title="Language for this room on this device"
+                  title="Choose a language for this editor and include it in copied links"
                   value={language}
                   onChange={e => changeLanguage(e.currentTarget.value)}
                 >

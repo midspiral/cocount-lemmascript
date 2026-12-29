@@ -20,13 +20,25 @@ self.MonacoEnvironment = {
   },
 }
 
+const registered = languages.getLanguages()
+
 export const languageOptions = [
   { id: "plaintext", name: "Plain text" },
-  ...languages.getLanguages()
+  ...registered
     .filter(language => language.id !== "plaintext")
     .map(({ id, aliases }) => ({ id, name: aliases?.[0] ?? id }))
     .sort((a, b) => a.name.localeCompare(b.name)),
 ]
+
+/** Accept Monaco IDs, names and extension shortcuts such as ts or py. */
+export function resolveLanguage(value: string | null): string | undefined {
+  const key = value?.trim().toLowerCase()
+  if (!key) return
+  const extension = key.startsWith(".") ? key : "." + key
+  return registered.find(lang => lang.id.toLowerCase() === key)?.id
+    ?? registered.find(lang => lang.aliases?.some(alias => alias.toLowerCase() === key))?.id
+    ?? registered.find(lang => lang.extensions?.some(ext => ext.toLowerCase() === extension))?.id
+}
 
 function editorTheme(theme: "light" | "dark") {
   const css = getComputedStyle(document.documentElement)
@@ -50,10 +62,11 @@ export function mountMonaco(
   room: RoomClient,
   onCaret: (offset: number) => void,
   theme: "light" | "dark",
+  language: string,
 ) {
   const view = editor.create(host, {
     value: "",
-    language: "plaintext",
+    language,
     ariaLabel: "Collaborative code editor",
     placeholder: "Type or paste code…",
     theme: editorTheme(theme),

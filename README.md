@@ -4,9 +4,11 @@ This branch demonstrates [Monaco](https://github.com/microsoft/monaco-editor) an
 
 ## Editing
 
-Monaco starts in **Plain text**. You can immediately type, search, select multiple occurrences and edit together. For syntax highlighting, pick a language next to the cursor position. Each browser remembers its choice per room. Changing languages leaves the shared text and history untouched. Language services such as completion vary by language. The app never runs the code.
+Monaco is the default on desktop and touch devices. Choose a language next to the cursor position for syntax highlighting. **Copy link** includes that choice so collaborators start with the same highlighting. Everyone can change their own setting without editing the shared text or history. The app never runs the code.
 
-Desktop browsers load Monaco on demand. Devices with a coarse primary pointer use the textarea. To compare the two editors, open `/?editor=monaco#demo` and `/?editor=basic#demo` in separate tabs.
+To preselect a language, put `?lang=typescript` before the room name, as in `/?lang=typescript#demo`. The picker also recognizes aliases and file extensions such as `ts` and `py`. A valid preset takes priority over the browser's saved choice for that room. With neither, the editor starts in **Plain text**. **New room** clears the preset.
+
+To compare both editors in one room, open `/#demo` and `/?editor=basic#demo` in separate tabs. The textarea also serves as a fallback if the Monaco module fails to load.
 
 - **Cmd/Ctrl+Z** undoes your last edit. **Cmd/Ctrl+Shift+Z** redoes it. Indenting several lines takes one undo step.
 - **Diff** compares two points in the room's operation history. Drag A or B, use the arrow keys for individual operations, or step by line and edit boundaries. **Restore A** applies that revision as a new shared edit. **Done** closes the comparison.

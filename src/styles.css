@@ -616,6 +616,17 @@ body {
   }
 }
 
+@media (max-width: 420px) {
+  .status-bar:has(.language-picker) {
+    column-gap: 6px;
+    padding-inline: 10px;
+  }
+
+  .status-bar:has(.language-picker) .room-status {
+    gap: 8px;
+  }
+}
+
 @media (max-width: 380px) {
   .position,
   .history-endpoints {

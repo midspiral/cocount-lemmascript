@@ -21,8 +21,8 @@ export async function testMonaco(browser, baseUrl) {
   const b = await browser.newPage({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 740 } })
   const errors = []
   a.on("pageerror", error => errors.push(error.message))
-  const url = baseUrl + "/#monaco-mixed-" + Date.now()
-  await Promise.all([a.goto(url), b.goto(url)])
+  const room = "#monaco-mixed-" + Date.now()
+  await Promise.all([a.goto(baseUrl + "/" + room), b.goto(baseUrl + "/?editor=basic" + room)])
   const mode = a.getByRole("combobox", { name: "Language" })
   const input = a.locator(".monaco-host textarea.inputarea")
   const peer = b.locator(".textarea")
@@ -33,6 +33,7 @@ export async function testMonaco(browser, baseUrl) {
   await a.keyboard.insertText("let x = 10")
   await waitText(b, "let x = 10")
   await mode.selectOption("typescript")
+  assert.equal(new URL(a.url()).searchParams.get("lang"), "typescript")
   await a.waitForFunction(() => {
     const tokens = document.querySelectorAll(".monaco-host .view-line span span")
     return new Set([...tokens].map(span => getComputedStyle(span).color)).size > 1
@@ -66,12 +67,14 @@ export async function testMonaco(browser, baseUrl) {
   assert.equal(await mode.inputValue(), "typescript")
   await a.getByRole("button", { name: "New room" }).click()
   await a.waitForFunction(() => document.querySelector(".language-picker")?.value === "plaintext")
+  assert.equal(new URL(a.url()).searchParams.has("lang"), false)
   await input.focus()
   await a.keyboard.insertText("another room")
   await waitMonaco(a, "another room")
   await a.goBack()
   await waitMonaco(a, "// hello\nlet x = 100")
   assert.equal(await mode.inputValue(), "typescript")
+  assert.equal(new URL(a.url()).searchParams.get("lang"), "typescript")
   await a.getByRole("button", { name: "Diff" }).click()
   await a.getByRole("button", { name: "Restore A" }).click()
   await waitText(b, "")
@@ -82,7 +85,45 @@ export async function testMonaco(browser, baseUrl) {
   assert.deepEqual(errors, [])
   await Promise.all([a.close(), b.close()])
   console.log("ok   Monaco: plain text, syntax, theme, per-room language, touch peer, anchored caret, undo and restore")
+  await testLanguageLinks(browser, baseUrl)
   await testComposition(browser, baseUrl)
+}
+
+async function testLanguageLinks(browser, baseUrl) {
+  const a = await browser.newPage({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 740 } })
+  const b = await browser.newPage()
+  const room = "#monaco-language-" + Date.now()
+  const picker = a.getByRole("combobox", { name: "Language" })
+  await a.goto(baseUrl + "/?lang=TS" + room)
+  await a.locator(".monaco-editor").waitFor({ timeout })
+  assert.equal(await picker.inputValue(), "typescript")
+  assert.equal(await a.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+  await picker.selectOption("python")
+  assert.equal(await a.locator(".diff-toggle").isDisabled(), true)
+  await a.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: { async writeText(url) { window.copiedLink = url } },
+    })
+  })
+  await a.getByRole("button", { name: "Copy link" }).click()
+  const link = await a.evaluate(() => window.copiedLink)
+  assert.equal(link, baseUrl + "/?lang=python" + room)
+  await b.goto(link)
+  await b.locator(".monaco-editor").waitFor({ timeout })
+  assert.equal(await b.locator(".language-picker").inputValue(), "python")
+  await b.locator(".language-picker").selectOption("javascript")
+  await a.locator(".monaco-host textarea.inputarea").focus()
+  await a.keyboard.insertText("abc")
+  await waitMonaco(b, "abc")
+  assert.equal(await picker.inputValue(), "python")
+  await a.goto(baseUrl + "/?language=rust" + room)
+  await waitMonaco(a, "abc")
+  assert.equal(await picker.inputValue(), "rust")
+  await a.goto(baseUrl + "/?lang=unknown-language" + room)
+  await waitMonaco(a, "abc")
+  assert.equal(await picker.inputValue(), "python")
+  await Promise.all([a.close(), b.close()])
+  console.log("ok   Monaco: touch default, language presets, copied links, saved preference and independent choices")
 }
 
 async function testComposition(browser, baseUrl) {
