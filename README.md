@@ -6,7 +6,7 @@ This branch demonstrates [Monaco](https://github.com/microsoft/monaco-editor) an
 
 Monaco is the default on desktop and touch devices. Choose a language next to the cursor position for syntax highlighting. **Copy link** includes that choice so collaborators start with the same highlighting. Everyone can change their own setting without editing the shared text or history. The app never runs the code.
 
-To preselect a language, put `?lang=typescript` before the room name, as in `/?lang=typescript#demo`. The picker also recognizes aliases and file extensions such as `ts` and `py`. A valid preset takes priority over the browser's saved choice for that room. With neither, the editor starts in **Plain text**. **New room** clears the preset.
+To preselect a language, put `?lang=typescript` before the room name, as in `/?lang=typescript#demo`. The picker also recognizes aliases and file extensions such as `ts` and `py`. A valid preset takes priority over the browser's saved choice for that room. With neither, the editor starts in **Plain text**. **New room** opens an empty document with the current language selected.
 
 To compare both editors in one room, open `/#demo` and `/?editor=basic#demo` in separate tabs. The textarea also serves as a fallback if the Monaco module fails to load.
 

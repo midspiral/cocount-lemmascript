@@ -462,9 +462,7 @@ export default function App() {
 
   function handleNewRoom() {
     const fresh = generateRoomId()
-    const url = roomUrl()
-    url.hash = fresh
-    window.history.pushState(null, "", url)
+    window.location.hash = fresh
     setRoomId(fresh)
   }
 
