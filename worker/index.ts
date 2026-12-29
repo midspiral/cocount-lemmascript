@@ -2,16 +2,16 @@ import { DurableObject } from "cloudflare:workers"
 import { type SyncRoom } from "fugue-lemmascript"
 import {
   sanitizeRoomId,
-  type CocountServerMessage,
+  type CocodeServerMessage,
 } from "../shared/protocol.js"
 import {
-  appendCocountBatchRows,
-  loadCocountRoom,
+  appendCocodeBatchRows,
+  loadCocodeRoom,
 } from "./storage.js"
 
 export interface Env {
   ASSETS: Fetcher
-  ROOMS: DurableObjectNamespace<CocountRoom>
+  ROOMS: DurableObjectNamespace<CocodeRoom>
 }
 
 interface SocketAttachment {
@@ -19,7 +19,7 @@ interface SocketAttachment {
   roomId: string
 }
 
-export class CocountRoom extends DurableObject<Env> {
+export class CocodeRoom extends DurableObject<Env> {
   private room: SyncRoom | null = null
   private loading: Promise<SyncRoom> | null = null
 
@@ -27,7 +27,7 @@ export class CocountRoom extends DurableObject<Env> {
     if (this.room) return this.room
     if (!this.loading) {
       this.loading = (async () => {
-        const room = await loadCocountRoom(roomId, this.ctx.storage)
+        const room = await loadCocodeRoom(roomId, this.ctx.storage)
 
         // Re-register any already-accepted hibernated WebSockets seamlessly on wakeup
         for (const ws of this.activeSockets()) {
@@ -64,7 +64,7 @@ export class CocountRoom extends DurableObject<Env> {
     })
   }
 
-  private sendWs(ws: WebSocket, msg: CocountServerMessage): void {
+  private sendWs(ws: WebSocket, msg: CocodeServerMessage): void {
     try {
       ws.send(JSON.stringify(msg))
     } catch {
@@ -72,7 +72,7 @@ export class CocountRoom extends DurableObject<Env> {
     }
   }
 
-  private broadcast(msg: CocountServerMessage, exclude?: WebSocket): void {
+  private broadcast(msg: CocodeServerMessage, exclude?: WebSocket): void {
     const payload = JSON.stringify(msg)
     for (const ws of this.activeSockets(exclude)) {
       try {
@@ -88,7 +88,7 @@ export class CocountRoom extends DurableObject<Env> {
     const payload = JSON.stringify({
       type: "peers",
       peers: sockets.length,
-    } satisfies CocountServerMessage)
+    } satisfies CocodeServerMessage)
     for (const ws of sockets) {
       try {
         ws.send(payload)
@@ -125,7 +125,7 @@ export class CocountRoom extends DurableObject<Env> {
       room = await this.ensureRoom(roomId)
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err)
-      console.error("CocountRoom failed to load storage:", detail)
+      console.error("CocodeRoom failed to load storage:", detail)
       return new Response("Failed to load room state from durable storage.", { status: 500 })
     }
 
@@ -162,7 +162,7 @@ export class CocountRoom extends DurableObject<Env> {
       room = await this.ensureRoom(att.roomId)
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err)
-      console.error("CocountRoom failed to load storage:", detail)
+      console.error("CocodeRoom failed to load storage:", detail)
       this.sendWs(ws, {
         type: "error",
         message: "Could not load room storage — reconnecting to retry.",
@@ -189,7 +189,7 @@ export class CocountRoom extends DurableObject<Env> {
 
     if (rec.type === "ops") {
       const res = await room.handleOpsAsync(att.sid, rec.ops, async (newlyApplied) => {
-        appendCocountBatchRows(this.ctx.storage, newlyApplied)
+        appendCocodeBatchRows(this.ctx.storage, newlyApplied)
       })
       if (res.ok) {
         this.sendWs(ws, res.ack)
@@ -203,7 +203,7 @@ export class CocountRoom extends DurableObject<Env> {
           res.saveError instanceof Error
             ? res.saveError.message
             : res.reason ?? "storage error"
-        console.error("CocountRoom storage/session error:", detail)
+        console.error("CocodeRoom storage/session error:", detail)
         this.sendWs(ws, {
           type: "error",
           message: "Could not save your edit — reconnecting to retry.",
@@ -238,7 +238,7 @@ export default {
     }
 
     if (url.pathname === "/api/health") {
-      return Response.json({ ok: true, service: "cocount-lemmascript" })
+      return Response.json({ ok: true, service: "cocode-lemmascript" })
     }
 
     return env.ASSETS.fetch(request)

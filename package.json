@@ -1,7 +1,7 @@
 {
-  "name": "cocount-lemmascript",
+  "name": "cocode-lemmascript",
   "version": "0.1.0",
-  "description": "Ultra-minimal collaborative word & character counter with word-by-word history diffing, powered by fugue-lemmascript and Cloudflare Durable Objects.",
+  "description": "A minimal collaborative code editor with line-by-line history, powered by fugue-lemmascript and Cloudflare Durable Objects.",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -10,7 +10,7 @@
     "dev:worker": "wrangler dev",
     "build": "npm run typecheck && vite build",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
-    "test": "tsx --test test/cocount.test.ts",
+    "test": "tsx --test test/cocode.test.ts",
     "test:browser": "tsx test/browser.spec.mjs",
     "check:worker": "wrangler deploy --dry-run",
     "deploy": "npm run build && wrangler deploy",

@@ -12,103 +12,106 @@ import {
   type PackedOp,
   type WirePackedOp,
 } from "fugue-lemmascript"
+import { cursorPosition, indentLines, insertNewline, lineStarts } from "../src/editor"
+import { OpTimeline, diffLines, replayOpsAt } from "../src/history"
 import {
-  OpTimeline,
-  buildHistoryCheckpoints,
-  countChars,
-  countWords,
-  diffWords,
-  replayOpsAt,
-} from "../src/counter"
-import {
-  COCOUNT_ROOM_OPTIONS,
+  COCODE_ROOM_OPTIONS,
   generateRoomId,
-  parseCocountServerMessage,
+  parseCocodeServerMessage,
   sanitizeRoomId,
 } from "../shared/protocol"
 import { RoomClient, storageKey } from "../src/sync"
 import {
-  COCOUNT_BATCHES_TABLE,
-  appendCocountBatchRows,
-  loadCocountRoom,
-  type CocountRoomStorage,
+  COCODE_BATCHES_TABLE,
+  appendCocodeBatchRows,
+  loadCocodeRoom,
+  type CocodeRoomStorage,
 } from "../worker/storage"
 
-test("countWords and countChars match counter.reflective.ink semantics", () => {
-  assert.equal(countWords(""), 0)
-  assert.equal(countChars(""), 0)
-  assert.equal(countWords("   \n\t "), 0)
-  assert.equal(countChars("   \n "), 5)
-
-  const sample = "Hello world! This is a quick test sentence.\n\nSecond paragraph here."
-  assert.equal(countWords(sample), 11)
-  assert.equal(countChars(sample), 67)
+test("cursor positions handle tabs, Unicode, blank lines and trailing newlines", () => {
+  const text = "\t🙂a\n\nb\tc\n"
+  const starts = lineStarts(text)
+  assert.deepEqual(lineStarts(""), [0])
+  assert.deepEqual(starts, [0, 5, 6, 10])
+  assert.deepEqual(cursorPosition(text, starts, 0), { line: 1, column: 1 })
+  assert.deepEqual(cursorPosition(text, starts, 3), { line: 1, column: 4 })
+  assert.deepEqual(cursorPosition(text, starts, 5), { line: 2, column: 1 })
+  assert.deepEqual(cursorPosition(text, starts, 8), { line: 3, column: 3 })
+  assert.deepEqual(cursorPosition(text, starts, 10), { line: 4, column: 1 })
 })
 
-test("diffWords produces exact, lossless word-by-word diffs preserving whitespace", () => {
+test("Enter copies indentation up to the caret and indents after an opening delimiter", () => {
+  assert.deepEqual(insertNewline("    foo", 2, 4), {
+    changes: [{ from: 2, to: 4, insert: "\n  " }], start: 5, end: 5,
+  })
+  for (const delimiter of ["{", "[", "("]) {
+    assert.equal(insertNewline("x\n\t" + delimiter, 4, 4).changes[0].insert, "\n\t  ")
+  }
+  assert.equal(insertNewline("\ncode", 0, 0).changes[0].insert, "\n")
+})
+
+test("indentation edits only line prefixes and maps both ends of the selection", () => {
+  assert.deepEqual(indentLines("ab", 1, 1, false), {
+    changes: [{ from: 1, to: 1, insert: "  " }], start: 3, end: 3,
+  })
+  assert.deepEqual(indentLines("a\nb\nc", 0, 4, false), {
+    changes: [{ from: 0, to: 0, insert: "  " }, { from: 2, to: 2, insert: "  " }],
+    start: 2, end: 8,
+  })
+  assert.deepEqual(indentLines("  a\n\tb\n c", 1, 8, true), {
+    changes: [
+      { from: 0, to: 2, insert: "" }, { from: 4, to: 5, insert: "" }, { from: 7, to: 8, insert: "" },
+    ],
+    start: 0, end: 4,
+  })
+  assert.deepEqual(indentLines("a", 0, 0, true), { changes: [], start: 0, end: 0 })
+  assert.deepEqual(indentLines("  a", 1, 1, true), {
+    changes: [{ from: 0, to: 2, insert: "" }], start: 0, end: 0,
+  })
+})
+
+test("diffLines compares complete lines, preserving indentation, blank lines and EOF", () => {
   const cases: Array<[string, string]> = [
     ["", ""],
-    ["hello world", "hello world"],
-    ["", "brand new draft"],
-    ["old draft", ""],
-    ["The quick brown fox jumps.", "The fast brown fox leaps!"],
-    [
-      "We propose a formally verified local-first editor.\n\nIt works offline.",
-      "We build a verified local-first word counter.\n\nIt works completely offline.",
-    ],
+    ["\n\n", "\n"],
+    ["x\n", "x"],
+    ["", "foo()\n"],
+    ["\tfoo()", ""],
+    ["a\n\nb", "a\n\tb\n"],
+    ["a\nb\nc\n", "c\nb\na\n"],
+    ["😀\nfoo\n", "😀\n  foo\n"],
   ]
-
   for (const [before, after] of cases) {
-    const parts = diffWords(before, after)
-    const reconstructedBefore = parts
-      .filter((p) => p.kind !== "add")
-      .map((p) => p.text)
-      .join("")
-    const reconstructedAfter = parts
-      .filter((p) => p.kind !== "del")
-      .map((p) => p.text)
-      .join("")
-
-    assert.equal(reconstructedBefore, before)
-    assert.equal(reconstructedAfter, after)
+    const parts = diffLines(before, after)
+    assert.equal(parts.filter(p => p.kind !== "add").map(p => p.text).join(""), before)
+    assert.equal(parts.filter(p => p.kind !== "del").map(p => p.text).join(""), after)
   }
-
-  const d = diffWords("one two three", "one four three")
-  assert.ok(d.some((p) => p.kind === "del" && p.text.includes("two")))
-  assert.ok(d.some((p) => p.kind === "add" && p.text.includes("four")))
-  assert.ok(d.some((p) => p.kind === "equal" && p.text.includes("one")))
-  assert.ok(d.some((p) => p.kind === "equal" && p.text.includes("three")))
+  assert.deepEqual(diffLines("one\n  two\nthree", "one\n  four\nthree"), [
+    { kind: "equal", text: "one\n" },
+    { kind: "del", text: "  two\n" },
+    { kind: "add", text: "  four\n" },
+    { kind: "equal", text: "three" },
+  ])
 })
 
-test("buildHistoryCheckpoints and replayOpsAt reconstruct every revision from FugueDoc op log", () => {
+test("OpTimeline replays every operation and steps between line and edit boundaries", () => {
   const doc = new FugueDoc(101)
-  applyTextDiff(doc, "First draft of our abstract.")
-  applyTextDiff(doc, "Concise draft of our abstract.")
-  applyTextDiff(doc, "Concise abstract.")
-
+  doc.insert(0, "a b\n\nc")
+  doc.delete(4)
+  doc.insert(4, "  ")
   const ops = doc.getOpLog()
-  const cps = buildHistoryCheckpoints(ops)
-
-  assert.equal(cps[0].opCount, 0)
-  assert.equal(cps[0].text, "")
-  assert.equal(cps[cps.length - 1].opCount, ops.length)
-  assert.equal(cps[cps.length - 1].text, "Concise abstract.")
-  assert.equal(cps[cps.length - 1].words, 2)
-  assert.ok(cps.length >= 4, `expected multiple slider checkpoints, got ${cps.length}`)
-
-  for (const cp of cps) {
-    assert.equal(replayOpsAt(ops, cp.opCount), cp.text)
-    assert.equal(cp.words, countWords(cp.text))
-    assert.equal(cp.chars, countChars(cp.text))
-  }
-
-  const timeline = new OpTimeline(ops, 8)
+  const timeline = new OpTimeline(ops)
   assert.equal(timeline.opCount, ops.length)
+  assert.deepEqual(timeline.stops, [0, 4, 5, 6, 7, 9])
+  assert.equal(timeline.nextStop(0), 4)
+  assert.equal(timeline.prevStop(4), 0)
+  assert.equal(timeline.prevStop(9), 7)
+  const replica = new FugueDoc(102)
   for (let k = 0; k <= ops.length; k++) {
-    assert.equal(timeline.textAt(k), replayOpsAt(ops, k))
+    if (k) replica.applyRemoteOps([ops[k - 1]])
+    assert.equal(timeline.textAt(k), replica.toString())
+    assert.equal(replayOpsAt(ops, k), replica.toString())
   }
-  assert.ok(timeline.nextWordStop(0) > 0 && timeline.nextWordStop(0) < ops.length)
-  assert.equal(timeline.prevWordStop(timeline.nextWordStop(0)), 0)
 })
 
 test("SyncRoom supports DO hibernation/restart via batch rows, offline DVV reconnect, save-failure 1011 recovery, and Restore A", async () => {
@@ -122,7 +125,7 @@ test("SyncRoom supports DO hibernation/restart via batch rows, offline DVV recon
         assert.ok(parsed)
         return parsed as PackedOp[]
       }),
-      { roomId: "abstract-room", ...COCOUNT_ROOM_OPTIONS },
+      { roomId: "abstract-room", ...COCODE_ROOM_OPTIONS },
     )
 
   const alice = new SyncClient({ roomId: "abstract-room" })
@@ -150,7 +153,7 @@ test("SyncRoom supports DO hibernation/restart via batch rows, offline DVV recon
   const hb1 = room.handleHello("b1", bob.createHelloMessage())
   assert.equal(hb1.ok, true)
   if (hb1.ok) {
-    assert.notEqual(parseCocountServerMessage(hb1.welcome), null)
+    assert.notEqual(parseCocodeServerMessage(hb1.welcome), null)
     bob.onWelcome(hb1.welcome)
   }
   assert.equal(bob.getText(), "Draft abstract for review.")
@@ -201,8 +204,8 @@ test("SyncRoom supports DO hibernation/restart via batch rows, offline DVV recon
   assert.equal(FugueDoc.treesEqual(alice.getDoc(), bob.getDoc()), true)
 
   // 4. Restore an earlier checkpoint cleanly via applyLocalText
-  const cps = buildHistoryCheckpoints(alice.getDoc().getOpLog())
-  const restore = alice.applyLocalText(cps[0].text)
+  const timeline = new OpTimeline(alice.getDoc().getOpLog())
+  const restore = alice.applyLocalText(timeline.textAt(0))
   const rRestore = await room.handleOpsAsync("a3", restore.opsToSend, async (batch) => {
     persistedBatchRows.push(JSON.stringify(encodePackedLog(batch)))
   })
@@ -298,12 +301,12 @@ test("undo after delete restores exact text and SyncClient.undo/redo returns exa
   assert.equal(emoji.getDoc().offsetToUtf16(emoji.resolveAnchor(eRedo.caretAnchor)), 2)
 })
 
-test("diffWords handles sparse edits on 300+ word documents without marking the middle replaced", () => {
-  const middle = Array.from({ length: 298 }, (_, i) => `word${i}`).join(" ")
-  const before = `alpha ${middle} omega`
-  const after = `ALPHA ${middle} OMEGA`
+test("diffLines handles sparse edits on 300-line files without marking the middle replaced", () => {
+  const middle = Array.from({ length: 298 }, (_, i) => `line${i}`).join("\n")
+  const before = `alpha\n${middle}\nomega`
+  const after = `ALPHA\n${middle}\nOMEGA`
 
-  const parts = diffWords(before, after)
+  const parts = diffLines(before, after)
   const reconstructedBefore = parts
     .filter((p) => p.kind !== "add")
     .map((p) => p.text)
@@ -320,12 +323,12 @@ test("diffWords handles sparse edits on 300+ word documents without marking the 
     .reduce((sum, p) => sum + p.text.length, 0)
   assert.ok(
     equalChars >= middle.length,
-    `expected untouched 298-word middle to stay equal (got ${equalChars} equal chars vs ${middle.length})`,
+    `expected untouched 298-line middle to stay equal (got ${equalChars} equal chars vs ${middle.length})`,
   )
 })
 
 test("SyncRoom & parseClientMessage reject malformed ops like object values and accept emoji", () => {
-  const room = new SyncRoom({ roomId: "validate-room", ...COCOUNT_ROOM_OPTIONS })
+  const room = new SyncRoom({ roomId: "validate-room", ...COCODE_ROOM_OPTIONS })
   room.connect("s1")
 
   assert.equal(
@@ -507,7 +510,44 @@ test("RoomClient clears cursor anchor on duplicate ops, drops departed Broadcast
   }
 })
 
-test("RoomClient undoes and redoes a replaced selection in ONE atomic press (via fugue v0.2)", () => {
+test("RoomClient groups block edits even if another peer deletes one of the indents", () => {
+  const origWS = globalThis.WebSocket
+  ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = undefined
+  const roomId = "indent-undo"
+  let notifications = 0
+  const client = new RoomClient(roomId, { onChange: () => notifications++ })
+  try {
+    const peer = new FugueDoc(401)
+    const seed = "one😀\ntwo\nthree"
+    peer.applyRemoteOps(client.applyText(seed))
+    notifications = 0
+    const command = indentLines(seed, 0, seed.length, false)
+    const ops = client.applyChanges(command.changes)
+    assert.equal(notifications, 1)
+    assert.equal(ops.length, 6)
+    assert.ok(ops.every(op => op.tag === "insert" && op.value === " "))
+    peer.applyRemoteOps(ops)
+    assert.equal(peer.toString(), "  one😀\n  two\n  three")
+
+    // Delete the second indent from the peer, leaving no inverse for that undo step.
+    client.sync.applyLocalPeerOps(roomId, peer.delete(7, 2))
+    peer.applyRemoteOps(client.undo().ops)
+    assert.equal(peer.toString(), seed)
+    client.undo()
+    assert.equal(client.doc.toString(), "")
+    client.redo()
+    assert.equal(client.doc.toString(), seed)
+    client.redo()
+    assert.equal(client.doc.toString(), "  one😀\ntwo\n  three")
+    client.undo()
+    assert.equal(client.doc.toString(), seed)
+  } finally {
+    client.destroy()
+    ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = origWS
+  }
+})
+
+test("RoomClient undoes and redoes a replaced selection in one press", () => {
   const origBC = globalThis.BroadcastChannel
   const origWS = globalThis.WebSocket
   ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = undefined
@@ -543,7 +583,7 @@ test("RoomClient reloads v3 compressed SyncClient localStorage snapshot & keeps 
   ;(globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = undefined
   ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = undefined
 
-  // 1. Compressed v3 SyncClient.save() snapshot reload under fresh `cocount:v3:room:*` namespace
+  // 1. Compressed v3 SyncClient.save() snapshot reload under fresh `cocode:v3:room:*` namespace
   const store = new Map<string, string>()
   const seed = new SyncClient({ roomId: "v3-room" })
   seed.applyLocalText("v3 offline draft")
@@ -592,20 +632,20 @@ test("RoomClient reloads v3 compressed SyncClient localStorage snapshot & keeps 
   }
 })
 
-test("v0.3 R4: CoCount packed SQLite storage persists compact runs, fails closed on corrupt rows, and reloads 250k history", async () => {
+test("v0.3 R4: Cocode packed SQLite storage persists compact runs, fails closed on corrupt rows, and reloads 250k history", async () => {
   const makeStorageDouble = (opts: { failInsertOnce?: boolean } = {}) => {
     const batches: string[] = []
     let failInsert = Boolean(opts.failInsertOnce)
 
-    const storage: CocountRoomStorage = {
+    const storage: CocodeRoomStorage = {
       sql: {
         exec(query: string, ...bindings: unknown[]) {
           const q = query.trim()
           if (q.startsWith("CREATE TABLE")) return { toArray: () => [] }
-          if (q.startsWith(`SELECT ops_json FROM ${COCOUNT_BATCHES_TABLE}`)) {
+          if (q.startsWith(`SELECT ops_json FROM ${COCODE_BATCHES_TABLE}`)) {
             return { toArray: () => batches.map((ops_json) => ({ ops_json })) }
           }
-          if (q.startsWith(`INSERT INTO ${COCOUNT_BATCHES_TABLE}`)) {
+          if (q.startsWith(`INSERT INTO ${COCODE_BATCHES_TABLE}`)) {
             if (failInsert) {
               failInsert = false
               throw new Error("SQLITE_BUSY: simulated write failure")
@@ -633,28 +673,28 @@ test("v0.3 R4: CoCount packed SQLite storage persists compact runs, fails closed
   {
     const { storage, batches } = makeStorageDouble({ failInsertOnce: true })
     const doc = new FugueDoc(7)
-    doc.insert(0, "Packed CoCount v3 draft!")
+    doc.insert(0, "Packed Cocode v3 draft!")
     const packed = doc.getPackedOpLog()
 
-    assert.throws(() => appendCocountBatchRows(storage, packed), /SQLITE_BUSY/)
+    assert.throws(() => appendCocodeBatchRows(storage, packed), /SQLITE_BUSY/)
     assert.equal(batches.length, 0)
 
-    appendCocountBatchRows(storage, packed)
+    appendCocodeBatchRows(storage, packed)
     assert.equal(batches.length, 1)
-    const room = await loadCocountRoom("packed-v3-room", storage)
-    assert.equal(room.getText(), "Packed CoCount v3 draft!")
+    const room = await loadCocodeRoom("packed-v3-room", storage)
+    assert.equal(room.getText(), "Packed Cocode v3 draft!")
   }
 
   // 2. Corrupt row or non-causal history fails closed (never silently opens empty)
   {
     const { storage, batches } = makeStorageDouble()
     batches.push("{not valid json")
-    await assert.rejects(() => loadCocountRoom("corrupt-room", storage))
+    await assert.rejects(() => loadCocodeRoom("corrupt-room", storage))
   }
   {
     const { storage, batches } = makeStorageDouble()
     batches.push(JSON.stringify([["i", 2, 1, 99, 1, "r", "x"]]))
-    await assert.rejects(() => loadCocountRoom("orphan-room", storage))
+    await assert.rejects(() => loadCocodeRoom("orphan-room", storage))
   }
 
   // 3. 200k paste + delete persists in compact packed rows and reloads cleanly
@@ -663,10 +703,10 @@ test("v0.3 R4: CoCount packed SQLite storage persists compact runs, fails closed
     const doc = new FugueDoc(11)
     doc.insert(0, "a".repeat(200_000))
     doc.delete(0, 200_000)
-    appendCocountBatchRows(storage, doc.getPackedOpLog())
+    appendCocodeBatchRows(storage, doc.getPackedOpLog())
     assert.equal(batches.length, 1)
     assert.ok(Buffer.byteLength(batches[0], "utf8") < 250 * 1024)
-    const room = await loadCocountRoom("scale-200k-room", storage)
+    const room = await loadCocodeRoom("scale-200k-room", storage)
     assert.equal(room.getText(), "")
     assert.equal(room.getNodeCount(), 200_001)
   }

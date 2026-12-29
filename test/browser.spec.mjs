@@ -1,5 +1,5 @@
 /**
- * Real Headless Chromium (Playwright) E2E Test Suite for `cocount-lemmascript`.
+ * Real Headless Chromium (Playwright) E2E Test Suite for `cocode-lemmascript`.
  *
  * Serves the real Vite-built `dist/` bundle alongside a live WebSocket server running
  * `fugue-lemmascript`'s `SyncRoom` (matching `worker/index.ts`), and verifies:
@@ -16,7 +16,7 @@ import { extname, join, resolve } from "node:path"
 import { chromium } from "playwright-core"
 import { WebSocketServer } from "ws"
 import { encodePackedLog, FugueDoc, packLog, SyncRoom } from "fugue-lemmascript"
-import { COCOUNT_ROOM_OPTIONS, sanitizeRoomId } from "../shared/protocol.ts"
+import { COCODE_ROOM_OPTIONS, sanitizeRoomId } from "../shared/protocol.ts"
 
 const DIST_DIR = resolve("dist")
 if (!existsSync(join(DIST_DIR, "index.html"))) {
@@ -58,7 +58,7 @@ function startTestServer() {
   function getRoom(roomId) {
     let room = rooms.get(roomId)
     if (!room) {
-      room = new SyncRoom({ roomId, ...COCOUNT_ROOM_OPTIONS })
+      room = new SyncRoom({ roomId, ...COCODE_ROOM_OPTIONS })
       rooms.set(roomId, room)
       socketsByRoom.set(roomId, new Set())
     }
@@ -1237,7 +1237,7 @@ try {
 
     // Verify ZERO storage quota banner and compact localStorage snapshot (< 250 KiB for 200k paste+delete!)
     const { hasBanner, savedBytes } = await page.evaluate((id) => {
-      const saved = localStorage.getItem(`cocount:v3:room:${id}`) ?? ""
+      const saved = localStorage.getItem(`cocode:v3:room:${id}`) ?? ""
       return {
         hasBanner: document.querySelector(".notice-banner") !== null,
         savedBytes: new TextEncoder().encode(saved).length,
@@ -1260,6 +1260,127 @@ try {
     console.log(
       `ok   browser test 17: 200k paste+delete persisted in Chromium localStorage (${(savedBytes / 1024).toFixed(1)} KiB, zero QuotaExceededError) and reloaded cleanly`,
     )
+  }
+
+  // ── Editor controls, keyboard exit, and scrolled mobile gutter ──
+  {
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+    await page.goto(baseUrl + "/#browser-code-editing")
+    await page.locator(".dot.online").waitFor()
+    const ta = page.getByRole("textbox", { name: "Collaborative code editor" })
+    await ta.waitFor()
+    assert.equal(await ta.getAttribute("wrap"), "off")
+    assert.equal(await ta.getAttribute("spellcheck"), "false")
+    assert.equal(await ta.getAttribute("autocapitalize"), "off")
+    assert.equal(await ta.getAttribute("autocorrect"), "off")
+    assert.equal(await page.locator(".position").innerText(), "Ln 1, Col 1")
+    await ta.fill("function double(x) {")
+    await ta.press("Enter")
+    assert.equal(await ta.inputValue(), "function double(x) {\n  ")
+    await page.keyboard.insertText("return x * 2")
+    await ta.press("Enter")
+    await ta.press("Shift+Tab")
+    await page.keyboard.insertText("}")
+    assert.equal(await ta.inputValue(), "function double(x) {\n  return x * 2\n}")
+    assert.equal(await page.locator(".position").innerText(), "Ln 3, Col 2")
+    assert.equal(await page.locator(".gutter .current").innerText(), "3")
+    await ta.press("Tab")
+    assert.ok((await ta.inputValue()).endsWith("}  "))
+    await ta.press("Escape")
+    await page.keyboard.press("Tab")
+    assert.equal(await page.locator(".diff-toggle").evaluate(el => el === document.activeElement), true)
+
+    await page.setViewportSize({ width: 375, height: 667 })
+    await ta.fill(Array.from({ length: 85 }, (_, i) => "line " + i + " // " + "x".repeat(100)).join("\n"))
+    await ta.evaluate(el => {
+      el.scrollTop = 10 * parseFloat(getComputedStyle(el).lineHeight)
+      el.scrollLeft = 70
+    })
+    await page.waitForFunction(() => {
+      const el = document.querySelector("textarea")
+      const row = [...document.querySelectorAll(".gutter > div > div")].find(n => n.textContent === "11")
+      const top = el.getBoundingClientRect().top + parseFloat(getComputedStyle(el).paddingTop)
+      return row && Math.abs(row.getBoundingClientRect().top - top) < 1
+    }, undefined, { timeout: 3000 })
+    assert.ok(await ta.evaluate(el => el.scrollLeft > 0 && el.scrollWidth > el.clientWidth))
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+    await ta.fill("const answer = 42\n".repeat(50))
+    await ta.evaluate(el => {
+      el.setSelectionRange(el.value.length, el.value.length)
+      el.scrollTop = el.scrollHeight
+    })
+    await ta.press("Enter")
+    assert.ok(await ta.evaluate(el =>
+      el.scrollHeight - el.scrollTop - el.clientHeight < parseFloat(getComputedStyle(el).lineHeight),
+    ), "Enter should keep the new line in view")
+    await ctx.close()
+    console.log("ok   browser test 18: code input, keyboard exit, cursor position and mobile gutter")
+  }
+
+  // ── Indent only the selected prefixes while another collaborator changes the code ──
+  {
+    const id = "browser-code-indent"
+    const a = await browser.newPage()
+    const b = await browser.newPage()
+    await Promise.all([a.goto(baseUrl + "/#" + id), b.goto(baseUrl + "/#" + id)])
+    await a.waitForFunction(() => document.body.innerText.includes("2 peers"))
+    const ta = a.locator("textarea")
+    const tb = b.locator("textarea")
+    const seed = "f()\ng(😀)\nh()"
+    const waitText = (page, value) => page.waitForFunction(
+      expected => document.querySelector("textarea")?.value === expected, value, { timeout: 5000 },
+    )
+    await ta.fill(seed)
+    await waitText(b, seed)
+    server.pauseOps(id)
+    await ta.evaluate(el => el.setSelectionRange(0, el.value.indexOf("h"), "backward"))
+    await ta.press("Tab")
+    assert.equal(await ta.inputValue(), "  f()\n  g(😀)\nh()")
+    assert.equal(await ta.evaluate(el => el.selectionDirection), "backward")
+    await tb.focus()
+    await tb.evaluate(el => el.setSelectionRange(6, 6))
+    await b.keyboard.insertText("x")
+    await server.resumeOps(id)
+
+    const indented = "  f()\n  g(x😀)\nh()"
+    const original = "f()\ng(x😀)\nh()"
+    await Promise.all([waitText(a, indented), waitText(b, indented)])
+    const mod = process.platform === "darwin" ? "Meta" : "Control"
+    await ta.press(mod + "+z")
+    await Promise.all([waitText(a, original), waitText(b, original)])
+    await ta.press(mod + "+Shift+z")
+    await Promise.all([waitText(a, indented), waitText(b, indented)])
+    await ta.evaluate(el => el.setSelectionRange(0, el.value.indexOf("h")))
+    await ta.press("Shift+Tab")
+    await Promise.all([waitText(a, original), waitText(b, original)])
+    await a.close()
+    await b.close()
+    console.log("ok   browser test 19: one-step block indent, undo, redo and outdent keep concurrent code")
+  }
+
+  // ── History compares lines and restoration is a normal undoable edit ──
+  {
+    const page = await browser.newPage()
+    await page.goto(baseUrl + "/#browser-code-diff")
+    await page.locator(".dot.online").waitFor()
+    const ta = page.locator("textarea")
+    await ta.fill("function double(x) {\n  return x * 2\n}\n")
+    await page.getByRole("button", { name: "Diff" }).click()
+    await page.getByRole("button", { name: "Step A forward one line or edit" }).click()
+    assert.equal(await page.locator(".diff-equal > span:last-child").textContent(), "function double(x) {\n")
+    assert.equal(await page.locator(".diff-add > span:last-child").textContent(), "  return x * 2\n}\n")
+    assert.equal(await page.locator(".changes .added").innerText(), "+2")
+    await page.setViewportSize({ width: 360, height: 680 })
+    await page.getByRole("button", { name: "Switch to dark mode" }).click()
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "dark")
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+    await page.getByRole("button", { name: "Restore A" }).click()
+    assert.equal(await ta.inputValue(), "function double(x) {\n")
+    await ta.press(process.platform === "darwin" ? "Meta+z" : "Control+z")
+    assert.equal(await ta.inputValue(), "function double(x) {\n  return x * 2\n}\n")
+    await page.close()
+    console.log("ok   browser test 20: line diff, step, restore and undo")
   }
 } finally {
   await browser.close()

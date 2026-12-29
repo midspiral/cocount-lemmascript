@@ -19,16 +19,16 @@ export {
 }
 
 /** Shared `SyncRoom` limits used by both the Cloudflare Durable Object and tests. */
-export const COCOUNT_ROOM_OPTIONS = {
+export const COCODE_ROOM_OPTIONS = {
   maxNodes: 250_000,
   maxOpsPerMessage: 4_000,
 } as const
 
-export const COCOUNT_MAX_WIRE_OPS = 500_000
-export const COCOUNT_MAX_SYNC_STATE_ENTRIES = COCOUNT_ROOM_OPTIONS.maxNodes
+export const COCODE_MAX_WIRE_OPS = 500_000
+export const COCODE_MAX_SYNC_STATE_ENTRIES = COCODE_ROOM_OPTIONS.maxNodes
 
-/** Cloudflare Durable Object -> Client messages (`fugue-lemmascript` v3 sync + Cocount presence/errors). */
-export type CocountServerMessage =
+/** Cloudflare Durable Object -> Client messages (`fugue-lemmascript` v3 sync + Cocode presence/errors). */
+export type CocodeServerMessage =
   | SyncServerMessage
   | { type: "peers"; peers: number }
   | { type: "error"; message: string }
@@ -40,17 +40,17 @@ export type TabMessage =
   | { type: "sync-res"; roomId: string; from: number; to: number; ops: WirePackedOp[] }
   | { type: "bye"; roomId: string; from: number }
 
-export function parseCocountClientMessage(raw: unknown): SyncClientMessage | null {
+export function parseCocodeClientMessage(raw: unknown): SyncClientMessage | null {
   return parseClientMessage(raw, {
-    maxOps: COCOUNT_ROOM_OPTIONS.maxOpsPerMessage,
-    maxSyncStateEntries: COCOUNT_MAX_SYNC_STATE_ENTRIES,
+    maxOps: COCODE_ROOM_OPTIONS.maxOpsPerMessage,
+    maxSyncStateEntries: COCODE_MAX_SYNC_STATE_ENTRIES,
   })
 }
 
-export function parseCocountServerMessage(raw: unknown): CocountServerMessage | null {
+export function parseCocodeServerMessage(raw: unknown): CocodeServerMessage | null {
   const syncMsg = parseServerMessage(raw, {
-    maxOps: COCOUNT_MAX_WIRE_OPS,
-    maxSyncStateEntries: COCOUNT_MAX_SYNC_STATE_ENTRIES,
+    maxOps: COCODE_MAX_WIRE_OPS,
+    maxSyncStateEntries: COCODE_MAX_SYNC_STATE_ENTRIES,
   })
   if (syncMsg) return syncMsg
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null

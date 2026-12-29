@@ -1,61 +1,59 @@
-# `cocount-lemmascript`
+# cocode
 
-An ultra-minimal, distraction-free **collaborative word & character counter** (inspired by [counter.reflective.ink](https://counter.reflective.ink/)) with a **two-point word-by-word history diff slider**, powered by [`fugue-lemmascript`](https://github.com/midspiral/fugue-lemmascript) and hosted on **Cloudflare Workers + SQLite Durable Objects**.
+A minimal collaborative code editor built with a native monospace textarea and [Fugue](https://github.com/midspiral/fugue-lemmascript). Each room holds one plain-text document. Open a room and use **Copy link** to invite someone. Anyone with the link can read and edit the document and its history.
 
-## Features
+## Editing
 
-- **Distraction-free writing:** Pure canvas, monospace `<textarea>`, and one quiet serif stats pill (`Words`, `Characters`) — light mode by default with a subtle Light/Dark toggle.
-- **Zero-account live & async collaboration:** Share the `#room-id` URL to edit together live. Each new room gets a 128-bit random slug and is backed by a hibernatable Cloudflare SQLite Durable Object (`SyncRoom` from `fugue-lemmascript`) storing one SQLite row per compressed RLE batch in `fugue_packed_batches_v3` (no `AUTOINCREMENT`, avoiding both single-key size limits and per-op write amplification).
-- **Local-first & offline-tolerant:** Uses `fugue-lemmascript` `v0.3.0`'s `SyncClient` (immutable 52-bit CSPRNG replica IDs, required `roomId`, selection-aware `applyTextEdit`, interval-DVV compressed `v3` delta sync, ack-paced chunking, exponential reconnect backoff, `1011` save-failure recovery, and copyable rejected-text recovery), persists compressed RLE snapshots per room in `localStorage` (`cocount:v3:room:*` — storing a 200,000-character paste+delete in ~197 KiB, with a dismissible warning if browser storage is full), and syncs offline across local browser tabs via `BroadcastChannel` (`cocount-v3-*`, forwarding unconfirmed peer ops in causal order once any tab is online).
-- **Cursor preservation, IME safety & local undo:** Uses `fugue-lemmascript`'s Dafny-verified tombstone-safe `CursorAnchor`s with synchronous `flushSync` DOM updates on remote edits, defers remote edits while an IME composition (`compositionstart`/`compositionend`) is active so CJK/mobile input never corrupts, and intercepts `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z` for atomic single-press local undo/redo (including replaced selections).
-- **Word-by-word History Diff Slider (`Diff`):** Replays causal prefixes of `FugueDoc.getOpLog()` through the verified Fugue core, letting you drag any two points (`A` ↔ `B`) to inspect inline word-by-word additions/deletions, live word/character deltas, and optionally restore point `A`.
-- **Optional word target:** Click `Words: N` in the bottom pill to set or clear a word limit (e.g., `250`).
+- Line numbers follow vertical scrolling. Long lines scroll horizontally. The footer shows the active line and column, starting at one.
+- **Tab** inserts two spaces or indents selected lines. **Shift+Tab** removes up to two leading spaces or one tab. A selection that ends at the start of a line leaves that line alone.
+- **Enter** copies the current indentation and adds one level after `{`, `[` or `(`. Spelling correction and automatic capitalization are disabled.
+- **Escape** followed by **Tab** or **Shift+Tab** moves keyboard focus out of the editor.
+- **Cmd/Ctrl+Z** undoes your last edit. **Cmd/Ctrl+Shift+Z** redoes it. Block indentation changes only the leading whitespace and takes one undo step.
+- **Diff** compares two points in the room's operation history. Drag A or B, use the arrow keys for individual operations, or step by line and edit boundaries. **Restore A** applies that revision as a new shared edit. **Done** closes the comparison.
 
-## Verification Scope
+The editor displays code as plain text. It does not run code or load a syntax highlighter.
 
-- **Formally proved in Dafny (`fugue-lemmascript`):** The core Fugue CRDT tree, Strong List Specification, forward/backward non-interleaving, iterative runtime refinement, tombstone-safe anchors, causal batch validation, DVV delta convergence, bounded undo, R1/R2 operation-log & interval-DVV compression, and R3 in-memory span-tree refinement in [`fugue-lemmascript`](https://github.com/midspiral/fugue-lemmascript) (**16,313 VCs, 0 errors, 0 axioms**).
-- **Exhaustively TLC-verified protocol (`fugue-lemmascript`):** `SyncClient` ↔ `SyncRoom` (`9,981,796` reachable states, 11 invariants, 9/9 mutants, 10,000 MBT steps).
-- **Tested (not formally proved):** `FugueDoc`'s TypeScript shell (`src/doc.ts`) and this `cocount-lemmascript` application (`CocountRoom` SQLite Durable Object, `RoomClient` WebSocket/BroadcastChannel/IME/localStorage bridge, `OpTimeline`, word diff, and React UI) are verified by unit/sync tests (`npm test`) and real headless Chromium Playwright tests (`npm run test:browser`, covering concurrent two-person typing, IME composition mid-remote-edit, `1011` save-failure recovery, and storage-banner dismissal).
+## Local development
 
-## Local Development
+Use Node.js 24 and install dependencies with `npm ci`. Start the local Worker and frontend in separate terminals.
 
 ```sh
-npm install
-npm run verify:all    # typecheck (client + worker), Vite build, unit tests, Chromium Playwright tests, worker dry-run
+npm run dev:worker
 ```
 
-Run the frontend + Cloudflare Worker locally in two terminals:
-
 ```sh
-# Terminal 1: local Cloudflare Worker + Durable Object (port 8787)
-npm run dev:worker
-
-# Terminal 2: Vite frontend with /api WebSocket proxy
 npm run dev
 ```
 
-*(Even without `dev:worker` running, opening two browser tabs at the same `#room` URL syncs live via `BroadcastChannel` and persists offline in `localStorage`.)*
+Vite proxies `/api` to the Worker on port 8787. For a single-process preview, run `npm run build` and then `npm run dev:worker` to serve the built assets directly.
 
-## Deploying to Cloudflare
+## Collaboration
 
-`wrangler.jsonc` uses **Static Assets + SQLite-backed Durable Objects** (`new_sqlite_classes: ["CocountRoom"]`), which runs on the Cloudflare Workers Free plan:
+[Fugue v0.3.0](https://github.com/midspiral/fugue-lemmascript/tree/v0.3.0) merges edits. The client saves compressed snapshots in localStorage under `cocode:v3:room:*`. Tabs on the same origin also sync through `BroadcastChannel`, so they can exchange edits while the Worker is unreachable. The client retries the WebSocket connection and sends missing operations on reconnect.
+
+The client anchors the active selection before integrating remote edits and defers incoming changes during IME composition. A storage warning indicates when local caching fails. Rejected edits with recoverable text can be copied from the warning banner.
+
+The Cloudflare Worker uses one SQLite Durable Object per room. The `cocode-lemmascript` Worker, `CocodeRoom` class, local snapshots and tab channels are separate from cocount. Existing cocount rooms stay with their original deployment.
+
+## Verification
 
 ```sh
-npx wrangler login
-npm run deploy        # builds dist/ and deploys Worker + Durable Object
+npm run verify:all
 ```
 
-Or connect `midspiral/cocount-lemmascript` directly in the Cloudflare Dashboard (**Workers & Pages → Create → Import a repository**) with build command `npm run build` and deploy command `npx wrangler deploy`.
+This typechecks the frontend and Worker, builds the frontend, runs unit and sync tests, exercises the app in headless Chromium, and checks the Worker with a Wrangler dry run. The browser suite uses a local Chrome or Chromium installation. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` or run `npx playwright-core install chromium` if needed.
+
+The formal proofs in Fugue cover its CRDT core. The editor, command grouping, line diff, networking, and Worker integration are tested application code.
 
 ## Layout
 
-```text
-shared/protocol.ts      Cocount server/tab protocol + room ID helpers (delegating op/sync parsing to fugue-lemmascript)
-worker/index.ts         Cloudflare Worker (ASSETS + /api/room/:id/ws) + CocountRoom Durable Object (SyncRoom + batch SQLite)
-src/counter.ts          Word/character counts, word-by-word LCS diff, & FugueOp history replay
-src/sync.ts             Local-first RoomClient (SyncClient + IME deferral + localStorage + BroadcastChannel + WebSocket)
-src/App.tsx             Minimal counter UI, flushSync CursorAnchor preservation, IME hooks, Cmd+Z undo, & Diff slider
-test/cocount.test.ts    Unit & sync tests (counts, word diff, history replay, SyncRoom persistence/1011, IME, quota banner)
-test/browser.spec.mjs   Real headless Chromium Playwright suite (2-person typing, IME mid-remote-edit, 1011 reconnect, quota UI)
-wrangler.jsonc          Cloudflare Workers + Static Assets + SQLite Durable Object config
-```
+- `src/App.tsx` and `src/LineNumbers.tsx` render the editor, cursor position and history controls.
+- `src/editor.ts` computes text changes and selection positions for editing commands.
+- `src/history.ts` replays causal prefixes of the operation log and compares complete lines.
+- `src/sync.ts` connects Fugue to the editor, browser storage, other tabs and the Worker.
+- `shared/protocol.ts` defines room identifiers and message limits.
+- `worker/index.ts` and `worker/storage.ts` handle WebSocket sessions and durable storage.
+
+## Deployment
+
+With a configured Cloudflare account, `npm run deploy` builds and publishes the Worker and static assets specified in `wrangler.jsonc`.

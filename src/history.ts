@@ -74,29 +74,17 @@ function renderTreeFast(nodes: FugueNode[]): string {
   return renderFromOrderFast(nodes, vis)
 }
 
-/** Whitespace-delimited word count (matching counter.reflective.ink). */
-export function countWords(text: string): number {
-  const trimmed = text.trim()
-  if (trimmed.length === 0) return 0
-  return trimmed.split(/\s+/).length
-}
-
-/** Total character count including spaces and newlines (matching counter.reflective.ink). */
-export function countChars(text: string): number {
-  return text.length
-}
-
-export interface WordDiffPart {
+export interface LineDiffPart {
   kind: "equal" | "add" | "del"
   text: string
 }
 
-function tokenizeWords(text: string): string[] {
-  if (text.length === 0) return []
-  return text.match(/\S+|\s+/g) ?? []
+function tokenizeLines(text: string): string[] {
+  // Keep the terminator with its line so a missing final newline is visible.
+  return text.match(/[^\n]*\n|[^\n]+$/g) ?? []
 }
 
-function pushCoalesced(out: WordDiffPart[], kind: WordDiffPart["kind"], text: string): void {
+function pushCoalesced(out: LineDiffPart[], kind: LineDiffPart["kind"], text: string): void {
   if (text.length === 0) return
   const last = out[out.length - 1]
   if (last && last.kind === kind) {
@@ -109,17 +97,15 @@ function pushCoalesced(out: WordDiffPart[], kind: WordDiffPart["kind"], text: st
 const MAX_MYERS_D = 2_000
 
 /**
- * Minimal word-by-word Myers O((M + N) * D) diff preserving whitespace and newlines.
- * Trims common prefix/suffix first; sparse edits on long documents (e.g., changing the
- * first and last word of a 5,000-word draft) stay O(N) instead of O(N^2).
+ * Myers diff on complete lines. Trim common ends and limit the trace for large rewrites.
  */
-export function diffWords(before: string, after: string): WordDiffPart[] {
+export function diffLines(before: string, after: string): LineDiffPart[] {
   if (before === after) {
     return before.length === 0 ? [] : [{ kind: "equal", text: before }]
   }
 
-  const a = tokenizeWords(before)
-  const b = tokenizeWords(after)
+  const a = tokenizeLines(before)
+  const b = tokenizeLines(after)
 
   let start = 0
   while (start < a.length && start < b.length && a[start] === b[start]) {
@@ -133,7 +119,7 @@ export function diffWords(before: string, after: string): WordDiffPart[] {
     bEnd -= 1
   }
 
-  const out: WordDiffPart[] = []
+  const out: LineDiffPart[] = []
   if (start > 0) {
     pushCoalesced(out, "equal", a.slice(0, start).join(""))
   }
@@ -184,11 +170,11 @@ export function diffWords(before: string, after: string): WordDiffPart[] {
     }
 
     if (foundD < 0) {
-      // Fallback only when more than MAX_MYERS_D tokens genuinely differ
+      // Fallback only when more than MAX_MYERS_D lines genuinely differ
       pushCoalesced(out, "del", midA.join(""))
       pushCoalesced(out, "add", midB.join(""))
     } else {
-      const reversed: WordDiffPart[] = []
+      const reversed: LineDiffPart[] = []
       let x = m
       let y = n
       for (let d = foundD; d >= 1; d--) {
@@ -233,59 +219,30 @@ export function diffWords(before: string, after: string): WordDiffPart[] {
   return out
 }
 
-export interface HistoryCheckpoint {
-  index: number
-  opCount: number
-  text: string
-  words: number
-  chars: number
-  label: string
-}
-
 /** Replay the first `opCount` causally ordered Fugue ops through the verified iterative core. */
 export function replayOpsAt(ops: FugueOp[], opCount: number): string {
   return renderTreeFast(replayOpsIntoTree(ops, opCount))
 }
 
-function opReplica(op: FugueOp): number {
-  return op.tag === "insert" ? op.id.replica : op.target.replica
-}
-
-/**
- * Fast, stack-safe random-access timeline over a causal `FugueOp[]` log.
- * Computes word boundaries in O(N) without cloning the tree on every op, and replays
- * requested revisions in O(k log k) using Map-indexed integration + Dafny-verified
- * iterative rendering — keeping Diff opening responsive even at 40,000+ characters.
- */
+/** The slider can seek to any operation. The step buttons move by line or edit. */
 export class OpTimeline {
-  readonly ops: FugueOp[]
   readonly opCount: number
-  readonly wordStops: number[]
+  readonly stops: number[] = [0]
   private readonly textCache = new Map<number, string>()
 
-  constructor(ops: FugueOp[], _stride?: number) {
-    this.ops = ops
+  constructor(readonly ops: FugueOp[]) {
     this.opCount = ops.length
-    const stops: number[] = [0]
-
+    const lineBreaks = new Set<string>()
     for (let i = 0; i < ops.length; i++) {
       const op = ops[i]
-      const k = i + 1
-      const nextOp = ops[i + 1]
-      const isLast = i === ops.length - 1
-      const switchedTag = nextOp !== undefined && nextOp.tag !== op.tag
-      const endedWord =
-        op.tag === "insert" &&
-        /\s/.test(op.value) &&
-        (nextOp === undefined || nextOp.tag !== "insert" || !/\s/.test(nextOp.value))
-      if (isLast || switchedTag || endedWord) {
-        if (stops[stops.length - 1] !== k) {
-          stops.push(k)
-        }
+      const next = ops[i + 1]
+      const lineBreak = op.tag === "insert" ? op.value === "\n" : lineBreaks.has(nodeIdKey(op.target))
+      if (lineBreak && op.tag === "insert") lineBreaks.add(nodeIdKey(op.id))
+      if (lineBreak || next?.tag !== op.tag ||
+          (op.tag === "insert" && next.tag === "insert" && op.id.replica !== next.id.replica)) {
+        this.stops.push(i + 1)
       }
     }
-    this.wordStops = stops
-    this.textCache.set(0, "")
   }
 
   /** Reconstruct exact document text at causal op index `opIndex` (`0..opCount`). */
@@ -295,89 +252,25 @@ export class OpTimeline {
     if (cached !== undefined) return cached
 
     const text = replayOpsAt(this.ops, k)
+    // Keep hot slider positions without retaining every snapshot during a long drag.
+    if (this.textCache.size >= 8) this.textCache.delete(this.textCache.keys().next().value!)
     this.textCache.set(k, text)
     return text
   }
 
-  /** Previous word/edit milestone strictly before `opIndex`. */
-  prevWordStop(opIndex: number): number {
-    for (let i = this.wordStops.length - 1; i >= 0; i--) {
-      if (this.wordStops[i] < opIndex) return this.wordStops[i]
+  /** Previous line/edit milestone strictly before `opIndex`. */
+  prevStop(opIndex: number): number {
+    for (let i = this.stops.length - 1; i >= 0; i--) {
+      if (this.stops[i] < opIndex) return this.stops[i]
     }
     return 0
   }
 
-  /** Next word/edit milestone strictly after `opIndex`. */
-  nextWordStop(opIndex: number): number {
-    for (let i = 0; i < this.wordStops.length; i++) {
-      if (this.wordStops[i] > opIndex) return this.wordStops[i]
+  /** Next line/edit milestone strictly after `opIndex`. */
+  nextStop(opIndex: number): number {
+    for (let i = 0; i < this.stops.length; i++) {
+      if (this.stops[i] > opIndex) return this.stops[i]
     }
     return this.opCount
   }
-}
-
-/**
- * Group a FugueDoc's causal op log into intuitive checkpoints
- * (word boundaries, insert/delete switches, collaborator switches, and chunked bursts)
- * in a single linear pass over the verified iterative Fugue core.
- */
-export function buildHistoryCheckpoints(ops: FugueOp[]): HistoryCheckpoint[] {
-  const checkpoints: HistoryCheckpoint[] = [
-    {
-      index: 0,
-      opCount: 0,
-      text: "",
-      words: 0,
-      chars: 0,
-      label: "Start",
-    },
-  ]
-
-  if (ops.length === 0) return checkpoints
-
-  let nodes = makeInitialTree()
-  let lastCheckpointAt = 0
-  let lastText = ""
-
-  for (let i = 0; i < ops.length; i++) {
-    const op = ops[i]
-    if (canApplyOpFast(nodes, op)) {
-      nodes = applyOpFast(nodes, op)
-    }
-
-    const opCount = i + 1
-    const nextOp = ops[i + 1]
-    const isLast = i === ops.length - 1
-    const sinceLast = opCount - lastCheckpointAt
-
-    const switchedTag = nextOp !== undefined && nextOp.tag !== op.tag
-    const switchedReplica =
-      nextOp !== undefined &&
-      op.tag === "insert" &&
-      nextOp.tag === "insert" &&
-      opReplica(nextOp) !== opReplica(op)
-    const endedWord =
-      op.tag === "insert" &&
-      /\s/.test(op.value) &&
-      (nextOp === undefined || nextOp.tag !== "insert" || !/\s/.test(nextOp.value))
-    const burstLimit = sinceLast >= 16
-
-    if (isLast || switchedTag || switchedReplica || endedWord || burstLimit) {
-      const text = renderTreeFast(nodes)
-      if (isLast || text !== lastText) {
-        checkpoints.push({
-          index: checkpoints.length,
-          opCount,
-          text,
-          words: countWords(text),
-          chars: countChars(text),
-          label: isLast ? "Current" : `Step ${checkpoints.length}`,
-        })
-        lastCheckpointAt = opCount
-        lastText = text
-      }
-    }
-  }
-
-  return checkpoints
 }

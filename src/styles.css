@@ -1,5 +1,6 @@
 :root {
   color-scheme: light;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --bg: #f6f8fc;
   --grid: #e5eaf3;
   --surface: #fff;
@@ -55,7 +56,7 @@ body {
 }
 
 #root {
-  max-width: 960px;
+  max-width: 1100px;
   min-height: 100vh;
   min-height: 100dvh;
   margin: 0 auto;
@@ -65,13 +66,9 @@ body {
   gap: 20px;
 }
 
-button,
-input {
+button {
   color: inherit;
   font: inherit;
-}
-
-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -88,8 +85,7 @@ button:disabled {
   opacity: 0.5;
 }
 
-button:focus-visible,
-.target-input:focus {
+button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -138,7 +134,6 @@ button:focus-visible,
 }
 
 .action:hover:not(:disabled),
-button.stat:hover,
 .step-btn:hover:not(:disabled),
 .action[aria-pressed="true"] {
   color: var(--accent);
@@ -160,40 +155,73 @@ button.stat:hover,
   min-width: 118px;
 }
 
-/* A single writing surface for editing and history. */
+/* The gutter, textarea, and revisions use the same line height and tab stops. */
 .editor-shell {
+  --pad: 22px;
   display: flex;
   flex-direction: column;
   flex: 1 0 auto;
+  overflow: hidden;
   background: var(--surface);
   box-shadow: var(--shadow);
   border: 1px solid var(--border);
   border-radius: 16px;
 }
 
-.textarea,
+.editor-frame,
 .diff-view {
-  /* Keep long revisions inside the same scrollable area as the editor. */
-  flex: 1 0 150px;
-  width: 100%;
+  flex: 1 0 160px;
   min-height: 0;
-  padding: 30px 34px;
-  border: none;
-  border-radius: 16px 16px 0 0;
-  background: transparent;
-  color: var(--text);
-  caret-color: var(--accent);
-  font: 16px/1.8 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font: 16px/25px var(--mono);
+  font-variant-ligatures: none;
+  tab-size: 2;
+}
+
+.editor-frame:not([hidden]) {
+  display: flex;
+  overflow: hidden;
+}
+
+.gutter {
+  overflow: hidden;
+  flex-shrink: 0;
+  padding: var(--pad) 16px 0 20px;
+  background: color-mix(in srgb, var(--bg) 60%, var(--surface));
+  border-right: 1px solid var(--border);
+  font-size: 14px;
+  text-align: right;
+  color: var(--placeholder);
+  user-select: none;
+}
+
+.gutter > div {
+  height: 0;
+}
+
+.gutter .current {
+  font-weight: 600;
+  color: var(--accent);
 }
 
 .textarea {
+  flex: 1;
+  min-width: 0;
   resize: none;
+  border: none;
   outline: none;
+  padding: var(--pad) 20px;
+  background: transparent;
+  color: var(--text);
+  caret-color: var(--accent);
+  font: inherit;
+  font-variant-ligatures: none;
+  white-space: pre;
+  overflow: auto;
+  tab-size: inherit;
 }
 
 .textarea::placeholder {
   color: var(--placeholder);
-  opacity: 1;
 }
 
 .editor-shell:has(.textarea:focus) {
@@ -202,95 +230,93 @@ button.stat:hover,
 }
 
 .diff-view {
-  overflow-y: auto;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  padding-block: var(--pad);
+  overflow: auto;
+  white-space: pre;
+}
+
+.diff-lines {
+  min-width: 100%;
+  width: max-content;
+}
+
+.diff-block {
+  display: flex;
+  padding-right: var(--pad);
+}
+
+.diff-sign {
+  width: 54px;
+  flex: none;
+  text-align: center;
+  user-select: none;
+}
+
+.no-newline,
+.diff-empty {
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.no-newline {
+  font: italic 13px/1.2 system-ui, sans-serif;
+  margin-left: 1em;
+  user-select: none;
 }
 
 .diff-empty {
-  color: var(--muted);
+  padding-left: var(--pad);
 }
 
 .diff-add {
   background: var(--add-bg);
+}
+
+.added,
+.diff-add {
   color: var(--add-text);
-  border-radius: 3px;
 }
 
 .diff-del {
   background: var(--del-bg);
-  color: var(--del-text);
-  border-radius: 3px;
 }
 
-/* Counts and collaboration status */
-.stats,
-.counts,
-.stat,
+.removed,
+.diff-del {
+  color: var(--del-text);
+}
+
+.status-bar,
+.changes,
 .room-status,
 .peer-status {
   display: flex;
   align-items: center;
 }
 
-.stats {
+.status-bar {
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 4px 18px;
-  padding: 12px 26px;
+  gap: 0 16px;
+  padding: 6px 22px;
   border-top: 1px solid var(--border);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
-.counts,
+.position,
+.changes {
+  font: 13px/1.5 var(--mono);
+  white-space: nowrap;
+}
+
+.changes {
+  gap: 12px;
+  font-weight: 600;
+}
+
 .room-status {
   gap: 20px;
-}
-
-.counts {
-  flex-wrap: wrap;
-  row-gap: 0;
-}
-
-.stat {
-  gap: 7px;
-  min-height: 40px;
-}
-
-.stat strong {
-  color: var(--text);
-  font-size: 21px;
-  font-weight: 600;
-  letter-spacing: -0.035em;
-  overflow-wrap: anywhere;
-}
-
-button.stat,
-label.stat {
-  margin: 0 -8px;
-  padding: 0 8px;
-}
-
-.stat svg {
-  width: 15px;
-  height: 15px;
-  stroke-width: 2;
-}
-
-.stat-over,
-.stat-over strong {
-  color: var(--del-text);
-}
-
-.target-input {
-  width: 72px;
-  font-size: 16px;
-  padding: 2px 5px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: var(--surface);
-  color: var(--text);
 }
 
 .divider {
@@ -505,45 +531,55 @@ label.stat {
     gap: 6px;
   }
 
-  .textarea,
-  .diff-view {
-    padding: 18px;
+  .editor-shell {
+    --pad: 16px;
   }
 
-  .stats,
+  .gutter {
+    padding-inline: 8px;
+  }
+
+  .textarea {
+    padding-inline: 12px;
+  }
+
+  .diff-sign {
+    width: 34px;
+  }
+
+  .status-bar,
   .history-bar {
-    padding: 10px 16px;
+    padding: 6px 14px;
     font-size: 13px;
   }
 
-  .stat,
-  .diff-toggle {
+  .history-bar {
+    padding-block: 12px;
+  }
+
+  .history-actions .action {
+    padding-inline: 10px;
+  }
+
+  .diff-toggle,
+  .endpoint-group {
     gap: 4px;
   }
 
-  .stat strong {
-    font-size: 17px;
+  .room-status {
+    gap: 12px;
+    margin-left: auto;
   }
 }
 
-@media (max-width: 540px) {
-  .stats {
-    padding-block: 4px;
-    gap: 0;
+@media (max-width: 380px) {
+  .position,
+  .history-endpoints {
+    font-size: 12px;
   }
 
-  .counts,
-  .room-status {
-    width: 100%;
-    justify-content: space-between;
-    column-gap: 10px;
-  }
-
-  .room-status {
-    padding-left: 4px;
-  }
-
-  .divider {
+  .divider,
+  .history-meta > strong {
     display: none;
   }
 }

@@ -16,11 +16,14 @@ import {
   type WirePackedOp,
 } from "fugue-lemmascript"
 import {
-  COCOUNT_MAX_SYNC_STATE_ENTRIES,
-  COCOUNT_MAX_WIRE_OPS,
-  parseCocountServerMessage,
+  COCODE_MAX_SYNC_STATE_ENTRIES,
+  COCODE_MAX_WIRE_OPS,
+  parseCocodeServerMessage,
   type TabMessage,
 } from "../shared/protocol.js"
+import type { TextChange } from "./editor.js"
+
+type LocalEdit = ReturnType<SyncClient["replace"]> & { caretAnchor?: CursorAnchor | null }
 
 export type ConnectionStatus = "connecting" | "online" | "offline"
 export type DisplayConnectionStatus = "connecting" | "syncing" | "online" | "offline"
@@ -49,7 +52,7 @@ const DEFAULT_ACK_TIMEOUT_MS = 12_000
 
 /** Fresh `v0.3` localStorage namespace for compressed `SyncClient` version-6 snapshots. */
 export function storageKey(roomId: string): string {
-  return `cocount:v3:room:${roomId}`
+  return `cocode:v3:room:${roomId}`
 }
 
 function loadSyncClientForRoom(roomId: string): SyncClient {
@@ -60,7 +63,7 @@ function loadSyncClientForRoom(roomId: string): SyncClient {
   if (!saved) return new SyncClient({ roomId })
 
   try {
-    return SyncClient.load(saved, { roomId, maxOps: COCOUNT_MAX_WIRE_OPS })
+    return SyncClient.load(saved, { roomId, maxOps: COCODE_MAX_WIRE_OPS })
   } catch {
     return new SyncClient({ roomId })
   }
@@ -92,6 +95,10 @@ export class RoomClient {
   private storageWarningDismissed = false
   private localTabPeers = new Set<number>()
   private wsPeers = 0
+  // Fugue records one undo entry per replacement. A block indent has one per line.
+  private undoSizes: number[] = []
+  private redoSizes: number[] = []
+  private grouping = false
   private unsubSync: () => void
   private handlePageHide: (() => void) | null = null
 
@@ -102,6 +109,7 @@ export class RoomClient {
     this.sync = loadSyncClientForRoom(roomId)
 
     this.unsubSync = this.sync.subscribe(() => {
+      if (this.grouping) return
       this.persist()
       this.callbacks.onChange()
     })
@@ -167,6 +175,11 @@ export class RoomClient {
     this.callbacks.onBeforeRemoteApply?.(doc)
     const mutated = apply()
     const afterDoc = this.doc
+    if (doc !== afterDoc) {
+      // A rejected edit can replace the entire document, including Fugue's undo stacks.
+      this.undoSizes = []
+      this.redoSizes = []
+    }
     const textChanged = mutated && afterDoc.toString() !== prevText
     this.callbacks.onAfterRemoteApply?.(afterDoc, textChanged)
   }
@@ -300,7 +313,7 @@ export class RoomClient {
 
   private setupBroadcastChannel(): void {
     if (typeof BroadcastChannel === "undefined") return
-    const bc = new BroadcastChannel(`cocount-v3-${this.roomId}`)
+    const bc = new BroadcastChannel(`cocode-v3-${this.roomId}`)
     this.bc = bc
 
     bc.onmessage = (ev: MessageEvent<TabMessage>) => {
@@ -325,7 +338,7 @@ export class RoomClient {
       this.updatePeerCount()
 
       if (msg.type === "ops") {
-        const packed = parsePackedLog(msg.ops, { maxOps: COCOUNT_MAX_WIRE_OPS })
+        const packed = parsePackedLog(msg.ops, { maxOps: COCODE_MAX_WIRE_OPS })
         if (packed && packed.length > 0) {
           const ops = unpackLog(packed)
           if (this.composing) this.deferredBcOps.push(ops)
@@ -333,8 +346,8 @@ export class RoomClient {
         }
       } else if (msg.type === "sync-req") {
         const state = parseSpanSyncState(msg.state, {
-          maxEntries: COCOUNT_MAX_SYNC_STATE_ENTRIES,
-          maxLogicalIds: COCOUNT_MAX_SYNC_STATE_ENTRIES,
+          maxEntries: COCODE_MAX_SYNC_STATE_ENTRIES,
+          maxLogicalIds: COCODE_MAX_SYNC_STATE_ENTRIES,
         })
         if (!state) return
         const packedDelta = this.doc.exportPackedDelta(state)
@@ -346,7 +359,7 @@ export class RoomClient {
           ops: encodePackedLog(packedDelta),
         } satisfies TabMessage)
       } else if (msg.type === "sync-res" && msg.to === this.sync.getReplicaId()) {
-        const packed = parsePackedLog(msg.ops, { maxOps: COCOUNT_MAX_WIRE_OPS })
+        const packed = parsePackedLog(msg.ops, { maxOps: COCODE_MAX_WIRE_OPS })
         if (packed && packed.length > 0) {
           const ops = unpackLog(packed)
           if (this.composing) this.deferredBcOps.push(ops)
@@ -462,7 +475,7 @@ export class RoomClient {
       } catch {
         return
       }
-      const msg = parseCocountServerMessage(raw)
+      const msg = parseCocodeServerMessage(raw)
       if (!msg) {
         if (
           typeof raw === "object" &&
@@ -555,11 +568,7 @@ export class RoomClient {
     }, delay)
   }
 
-  private emitLocalResult(res: {
-    ops: FugueOp[]
-    opsToSend: WirePackedOp[]
-    chunks: WirePackedOp[][]
-  }): void {
+  private emitLocalResult(res: LocalEdit): void {
     if (res.ops.length === 0) return
     if (this.sync.isConnected()) {
       this.enqueueOutboundChunks(res.chunks)
@@ -576,32 +585,66 @@ export class RoomClient {
     }
   }
 
+  /** Notify, persist, and broadcast once per command, preserving Fugue's wire chunks. */
+  private runCommand(kind: "edit" | "undo" | "redo", count: number, step: (i: number) => LocalEdit) {
+    const results: LocalEdit[] = []
+    this.grouping = count > 1
+    try {
+      for (let i = 0; i < count; i++) {
+        const result = step(i)
+        // A peer may already have deleted an insertion. Its undo creates no redo entry.
+        if (result.ops.length) results.push(result)
+      }
+    } finally {
+      this.grouping = false
+    }
+    if (!results.length) return { ops: [], caretAnchor: null }
+    if (kind === "edit") this.redoSizes = []
+    const inverse = kind === "undo" ? this.redoSizes : this.undoSizes
+    inverse.push(results.length)
+
+    const batch = results.length === 1 ? results[0] : {
+      ops: results.flatMap((r) => r.ops),
+      opsToSend: results.flatMap((r) => r.opsToSend),
+      chunks: results.flatMap((r) => r.chunks),
+    }
+    this.emitLocalResult(batch)
+    if (count > 1) {
+      this.persist()
+      this.callbacks.onChange()
+    }
+    return { ops: batch.ops, caretAnchor: results[results.length - 1].caretAnchor ?? null }
+  }
+
+  /** Input ranges are sorted and disjoint. Work backwards so earlier offsets remain valid. */
+  applyChanges(changes: readonly TextChange[]): FugueOp[] {
+    const doc = this.doc
+    const singleUnit = doc.length === doc.toString().length
+    return this.runCommand("edit", changes.length, (i) => {
+      const { from, to, insert } = changes[changes.length - 1 - i]
+      const start = singleUnit ? from : doc.utf16ToOffset(from)
+      const end = singleUnit ? to : doc.utf16ToOffset(to)
+      return this.sync.replace(start, end - start, insert)
+    }).ops
+  }
+
   /** Apply a selection-aware controlled textarea edit as exact Fugue CRDT ops. */
   applyTextEdit(nextText: string, hint?: TextEditHint): FugueOp[] {
-    const res = this.sync.applyTextEdit(nextText, hint)
-    this.emitLocalResult(res)
-    return res.ops
+    return this.runCommand("edit", 1, () => this.sync.applyTextEdit(nextText, hint)).ops
   }
 
   /** Apply a controlled textarea value change as minimal Fugue CRDT ops (value-only fallback). */
   applyText(nextText: string): FugueOp[] {
-    const res = this.sync.applyLocalText(nextText)
-    this.emitLocalResult(res)
-    return res.ops
+    return this.runCommand("edit", 1, () => this.sync.applyLocalText(nextText)).ops
   }
 
-  /** Local-only collaborative undo (reverts this peer's last edit atomically). */
+  /** Undo this peer's last command, including all lines of an indent. */
   undo(): { ops: FugueOp[]; caretAnchor: CursorAnchor | null } {
-    const res = this.sync.undo()
-    this.emitLocalResult(res)
-    return { ops: res.ops, caretAnchor: res.caretAnchor }
+    return this.runCommand("undo", this.undoSizes.pop() ?? 1, () => this.sync.undo())
   }
 
-  /** Local-only collaborative redo (reapplies this peer's last undone edit atomically). */
   redo(): { ops: FugueOp[]; caretAnchor: CursorAnchor | null } {
-    const res = this.sync.redo()
-    this.emitLocalResult(res)
-    return { ops: res.ops, caretAnchor: res.caretAnchor }
+    return this.runCommand("redo", this.redoSizes.pop() ?? 1, () => this.sync.redo())
   }
 
   destroy(): void {

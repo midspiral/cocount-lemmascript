@@ -2,12 +2,9 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import type { CursorAnchor, FugueDoc } from "fugue-lemmascript"
 import { generateRoomId, sanitizeRoomId } from "../shared/protocol"
-import {
-  OpTimeline,
-  countChars,
-  countWords,
-  diffWords,
-} from "./counter"
+import { OpTimeline, diffLines } from "./history"
+import { cursorPosition, indentLines, insertNewline, lineStarts, type EditorEdit } from "./editor"
+import { LineNumbers } from "./LineNumbers"
 import { RoomClient } from "./sync"
 
 type Theme = "light" | "dark"
@@ -19,7 +16,6 @@ const icons = {
   link: "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7",
   check: "m4 12 5 5L20 6",
   history: "M3 5v5h5M3.5 10a9 9 0 1 1 2 8M12 7v5l3.5 2",
-  chevron: "m6 9 6 6 6-6",
 }
 
 function Icon({ name }: { name: keyof typeof icons }) {
@@ -57,12 +53,6 @@ function resolveInitialRoomId(): string {
   const fresh = generateRoomId()
   window.history.replaceState(null, "", `#${fresh}`)
   return fresh
-}
-
-function formatDelta(n: number): { text: string; cls: string } {
-  if (n > 0) return { text: `+${n}`, cls: "delta-pos" }
-  if (n < 0) return { text: `${n}`, cls: "delta-neg" }
-  return { text: "0", cls: "delta-zero" }
 }
 
 interface DualRangeSliderProps {
@@ -202,22 +192,14 @@ function DualRangeSlider({ max, from, to, onChangeFrom, onChangeTo }: DualRangeS
 export default function App() {
   const [roomId, setRoomId] = useState<string>(() => resolveInitialRoomId())
   const [theme, setTheme] = useState<Theme>(() => {
-    if (typeof localStorage !== "undefined" && localStorage.getItem("cocount:theme") === "dark") {
+    if (typeof localStorage !== "undefined" && localStorage.getItem("cocode:theme") === "dark") {
       return "dark"
     }
     return "light"
   })
   const [copied, setCopied] = useState(false)
-  const [wordTarget, setWordTarget] = useState<number | null>(() => {
-    if (typeof localStorage === "undefined") return null
-    const raw = localStorage.getItem("cocount:wordTarget")
-    const n = raw ? Number(raw) : NaN
-    return Number.isInteger(n) && n > 0 ? n : null
-  })
-  const [editingTarget, setEditingTarget] = useState(false)
-  const [targetDraft, setTargetDraft] = useState("")
-
-  // History / word-by-word diff slider state
+  const [caret, setCaret] = useState(0)
+  const releaseTab = useRef(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [fromIdx, setFromIdx] = useState(0)
   const [toIdx, setToIdx] = useState(0)
@@ -226,7 +208,11 @@ export default function App() {
   const [composingText, setComposingText] = useState<string | null>(null)
   const isComposingRef = useRef(false)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
-  const pendingSelectionRef = useRef<{ start: CursorAnchor; end: CursorAnchor } | null>(null)
+  const pendingSelectionRef = useRef<{
+    start: CursorAnchor
+    end: CursorAnchor
+    direction?: HTMLTextAreaElement["selectionDirection"]
+  } | null>(null)
   const lastSelectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 })
   const pendingInputHintRef = useRef<{
     prevSelectionStart: number
@@ -240,7 +226,7 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme
     try {
-      localStorage.setItem("cocount:theme", theme)
+      localStorage.setItem("cocode:theme", theme)
     } catch {
       // ignore
     }
@@ -278,6 +264,7 @@ export default function App() {
             hasSelection ? "left" : "right",
           ),
           end: doc.createAnchor(doc.utf16ToOffset(el.selectionEnd), "right"),
+          direction: el.selectionDirection,
         }
       },
       onAfterRemoteApply: (_doc: FugueDoc, textChanged: boolean) => {
@@ -294,6 +281,11 @@ export default function App() {
       },
     })
     clientRef.current = client
+    pendingInputHintRef.current = null
+    pendingSelectionRef.current = null
+    lastSelectionRef.current = { start: 0, end: 0 }
+    setCaret(0)
+    releaseTab.current = false
     isComposingRef.current = false
     setComposingText(null)
     setHistoryOpen(false)
@@ -310,9 +302,14 @@ export default function App() {
   const client = clientRef.current
   const text = client ? client.doc.toString() : ""
   const displayText = composingText ?? text
-  const words = countWords(displayText)
-  const chars = countChars(displayText)
+  const starts = useMemo(() => lineStarts(displayText), [displayText])
+  const { line, column } = cursorPosition(displayText, starts, caret)
   const opCount = client ? client.doc.getOpLogLength() : 0
+
+  function recordSelection(el: HTMLTextAreaElement) {
+    lastSelectionRef.current = { start: el.selectionStart, end: el.selectionEnd }
+    setCaret(el.selectionDirection === "backward" ? el.selectionStart : el.selectionEnd)
+  }
 
   // Restore anchored cursor/selection cleanly after remote CRDT edits or local undo/redo render
   useLayoutEffect(() => {
@@ -324,8 +321,8 @@ export default function App() {
     const start = activeClient.doc.offsetToUtf16(activeClient.doc.resolveAnchor(pending.start))
     const end = activeClient.doc.offsetToUtf16(activeClient.doc.resolveAnchor(pending.end))
     const clampedEnd = Math.max(start, end)
-    el.setSelectionRange(start, clampedEnd)
-    lastSelectionRef.current = { start, end: clampedEnd }
+    el.setSelectionRange(start, clampedEnd, pending.direction)
+    recordSelection(el)
   }, [text])
 
   // Native `beforeinput` listener captures exact pre-edit selection & inputType for ALL browser edits
@@ -334,7 +331,13 @@ export default function App() {
     const el = textareaRef.current
     if (!el || historyOpen) return
     const onNativeBeforeInput = (ev: InputEvent) => {
-      if (isComposingRef.current) return
+      if (isComposingRef.current || ev.isComposing) return
+      // Software keyboards can send beforeinput without a corresponding Enter keydown.
+      if (ev.inputType === "insertLineBreak" && ev.cancelable) {
+        ev.preventDefault()
+        applyCommand(el, insertNewline(el.value, el.selectionStart, el.selectionEnd))
+        return
+      }
       pendingInputHintRef.current = {
         prevSelectionStart: el.selectionStart,
         prevSelectionEnd: el.selectionEnd,
@@ -359,15 +362,18 @@ export default function App() {
 
   const textFrom = timeline ? timeline.textAt(clampedFrom) : ""
   const textTo = timeline ? timeline.textAt(clampedTo) : ""
-  const wordsFrom = countWords(textFrom)
-  const wordsTo = countWords(textTo)
-  const charsFrom = countChars(textFrom)
-  const charsTo = countChars(textTo)
-
-  const diffParts = useMemo(() => {
-    if (!historyOpen || !timeline) return []
-    return diffWords(textFrom, textTo)
-  }, [historyOpen, timeline, textFrom, textTo])
+  const { diffParts, added, removed } = useMemo(() => {
+    let added = 0
+    let removed = 0
+    const diffParts = diffLines(textFrom, textTo).map(({ kind, text }) => {
+      const lines = (text.match(/\n/g)?.length ?? 0) + (text.endsWith("\n") ? 0 : 1)
+      if (kind === "add") added += lines
+      if (kind === "del") removed += lines
+      const sign = kind === "add" ? "+" : kind === "del" ? "−" : " "
+      return { kind, text, signs: (sign + "\n").repeat(lines) }
+    })
+    return { diffParts, added, removed }
+  }, [textFrom, textTo])
 
   function openHistory() {
     if (!client) return
@@ -396,44 +402,59 @@ export default function App() {
     setRoomId(fresh)
   }
 
-  function commitWordTarget() {
-    const parsed = Number(targetDraft.trim())
-    const next = Number.isInteger(parsed) && parsed > 0 ? parsed : null
-    setWordTarget(next)
-    setEditingTarget(false)
-    try {
-      if (next !== null) localStorage.setItem("cocount:wordTarget", String(next))
-      else localStorage.removeItem("cocount:wordTarget")
-    } catch {
-      // ignore
+  function applyCommand(el: HTMLTextAreaElement, edit: EditorEdit) {
+    if (!edit.changes.length) return
+    const { selectionDirection, scrollTop, scrollLeft } = el
+    pendingInputHintRef.current = null
+    pendingSelectionRef.current = null
+    flushSync(() => clientRef.current?.applyChanges(edit.changes))
+    el.setSelectionRange(edit.start, edit.end, selectionDirection)
+    // Programmatic selection changes don't scroll the caret like native Enter does.
+    if (edit.changes[0].insert.startsWith("\n")) {
+      const style = getComputedStyle(el)
+      const row = lineStarts(el.value.slice(0, edit.end)).length - 1
+      const height = parseFloat(style.lineHeight)
+      const top = row * height
+      const bottom = top + height + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+      el.scrollTop = Math.max(bottom - el.clientHeight, Math.min(top, scrollTop))
+      el.scrollLeft = 0
+    } else {
+      el.scrollTop = scrollTop
+      el.scrollLeft = scrollLeft
     }
+    recordSelection(el)
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (!client) return
-    const mod = e.metaKey || e.ctrlKey
-    if (!mod) return
+    if (!client || isComposingRef.current || e.nativeEvent.isComposing) return
+    const el = e.currentTarget
+    recordSelection(el)
+    if (e.key === "Shift") return
+    const letTabThrough = releaseTab.current
+    releaseTab.current = e.key === "Escape"
+    if (e.altKey) return
+    if (!e.metaKey && !e.ctrlKey) {
+      const { value, selectionStart, selectionEnd } = el
+      if (e.key === "Tab" && !letTabThrough) {
+        e.preventDefault()
+        applyCommand(el, indentLines(value, selectionStart, selectionEnd, e.shiftKey))
+      } else if (e.key === "Enter") {
+        e.preventDefault()
+        applyCommand(el, insertNewline(value, selectionStart, selectionEnd))
+      }
+      return
+    }
+
     const key = e.key.toLowerCase()
-    if (key === "z" && !e.shiftKey) {
-      e.preventDefault()
-      const prevText = client.doc.toString()
-      const { ops, caretAnchor } = client.undo()
-      if (ops.length > 0 && client.doc.toString() !== prevText) {
-        pendingSelectionRef.current = caretAnchor ? { start: caretAnchor, end: caretAnchor } : null
-      }
-    } else if ((key === "z" && e.shiftKey) || key === "y") {
-      e.preventDefault()
-      const prevText = client.doc.toString()
-      const { ops, caretAnchor } = client.redo()
-      if (ops.length > 0 && client.doc.toString() !== prevText) {
-        pendingSelectionRef.current = caretAnchor ? { start: caretAnchor, end: caretAnchor } : null
-      }
+    if (key !== "z" && key !== "y") return
+    e.preventDefault()
+    const prevText = client.doc.toString()
+    const { caretAnchor } = key === "z" && !e.shiftKey ? client.undo() : client.redo()
+    if (caretAnchor && client.doc.toString() !== prevText) {
+      pendingSelectionRef.current = { start: caretAnchor, end: caretAnchor }
     }
   }
 
-  const wordDelta = timeline ? formatDelta(wordsTo - wordsFrom) : null
-  const charDelta = timeline ? formatDelta(charsTo - charsFrom) : null
-  const overTarget = wordTarget !== null && words > wordTarget
   const recoveryText = client?.rejectedRecoveryText ?? ""
   const noticeMessage = client?.error ?? client?.storageWarning ?? null
   const displayStatus = client?.displayStatus ?? "connecting"
@@ -441,7 +462,7 @@ export default function App() {
   return (
     <>
       <header className="app-header">
-        <h1><img src="/tally.svg" alt="" width="30" height="30" />cocount</h1>
+        <h1><img src="/code.svg" alt="" width="30" height="30" />cocode</h1>
         <button
           type="button"
           className="action theme-toggle"
@@ -487,60 +508,27 @@ export default function App() {
         </div>
       )}
       <main className="editor-shell">
-        {historyOpen ? (
-          <div className="diff-view" aria-label="Word-by-word diff between selected revisions">
-            {diffParts.length === 0 ? (
-              <span className="diff-empty">Both revisions are empty.</span>
-            ) : (
-              diffParts.map((part, i) =>
-                part.kind === "add" ? (
-                  <ins key={i} className="diff-add">
-                    {part.text}
-                  </ins>
-                ) : part.kind === "del" ? (
-                  <del key={i} className="diff-del">
-                    {part.text}
-                  </del>
-                ) : (
-                  <span key={i}>{part.text}</span>
-                ),
-              )
-            )}
-          </div>
-        ) : (
+        <div className="editor-frame" key={roomId} hidden={historyOpen}>
+          <LineNumbers editor={textareaRef} count={starts.length} active={line} />
+          <span id="editor-help" hidden>
+            Tab indents. Shift and Tab outdent. Press Escape then Tab to leave the editor.
+          </span>
           <textarea
-            key={roomId}
             ref={textareaRef}
             className="textarea"
-            rows={8}
             value={displayText}
-            aria-label="Collaborative text area"
-            placeholder="Type or paste your text…"
-            onKeyDown={(e) => {
-              lastSelectionRef.current = {
-                start: e.currentTarget.selectionStart,
-                end: e.currentTarget.selectionEnd,
-              }
-              handleKeyDown(e)
-            }}
-            onSelect={(e) => {
-              lastSelectionRef.current = {
-                start: e.currentTarget.selectionStart,
-                end: e.currentTarget.selectionEnd,
-              }
-            }}
-            onClick={(e) => {
-              lastSelectionRef.current = {
-                start: e.currentTarget.selectionStart,
-                end: e.currentTarget.selectionEnd,
-              }
-            }}
-            onFocus={(e) => {
-              lastSelectionRef.current = {
-                start: e.currentTarget.selectionStart,
-                end: e.currentTarget.selectionEnd,
-              }
-            }}
+            aria-label="Collaborative code editor"
+            aria-describedby="editor-help"
+            placeholder="Type or paste code…"
+            wrap="off"
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            autoComplete="off"
+            onKeyDown={handleKeyDown}
+            onSelect={(e) => recordSelection(e.currentTarget)}
+            onFocus={(e) => recordSelection(e.currentTarget)}
+            onBlur={() => { releaseTab.current = false }}
             onCompositionStart={(e) => {
               isComposingRef.current = true
               compStartSelectionRef.current = {
@@ -570,12 +558,13 @@ export default function App() {
                     }
                   : undefined,
               )
-              lastSelectionRef.current = { start: el.selectionStart, end: el.selectionEnd }
+              recordSelection(el)
               clientRef.current?.setComposing(false)
             }}
             onChange={(e) => {
               pendingSelectionRef.current = null
               if (isComposingRef.current) {
+                recordSelection(e.currentTarget)
                 setComposingText(e.target.value)
                 return
               }
@@ -591,152 +580,130 @@ export default function App() {
                 nextSelectionStart: el.selectionStart,
                 nextSelectionEnd: el.selectionEnd,
               })
-              lastSelectionRef.current = { start: el.selectionStart, end: el.selectionEnd }
+              recordSelection(el)
             }}
           />
-        )}
-        {historyOpen && timeline && wordDelta && charDelta && (
-          <div className="history-bar">
-            <div className="history-meta">
-              <div className="history-deltas">
-                <span>
-                  <strong>Words:</strong> {wordsFrom} → {wordsTo}{" "}
-                  <span className={wordDelta.cls}>({wordDelta.text})</span>
-                </span>
-                <span>
-                  <strong>Characters:</strong> {charsFrom} → {charsTo}{" "}
-                  <span className={charDelta.cls}>({charDelta.text})</span>
-                </span>
-              </div>
-              <div className="history-actions">
-                {textFrom !== text && (
+        </div>
+        {historyOpen && timeline && (
+          <>
+            <div className="diff-view" role="region" aria-label="Line-by-line diff" tabIndex={0}>
+              {diffParts.length === 0 ? (
+                <span className="diff-empty">Both revisions are empty.</span>
+              ) : (
+                <div className="diff-lines">
+                  {diffParts.map(({ kind, text, signs }, i) => (
+                    <div key={i} className={`diff-block diff-${kind}`}>
+                      <span className="diff-sign" aria-hidden="true">{signs}</span>
+                      <span>
+                        {text}
+                        {kind !== "equal" && !text.endsWith("\n") && (
+                          <span className="no-newline">No final newline</span>
+                        )}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="history-bar">
+              <div className="history-meta">
+                <strong>Compare revisions</strong>
+                <div className="history-actions">
+                  {textFrom !== text && (
+                    <button
+                      type="button"
+                      className="action"
+                      onClick={() => {
+                        client?.applyText(textFrom)
+                        setHistoryOpen(false)
+                      }}
+                    >
+                      Restore A
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="action"
-                    onClick={() => {
-                      client?.applyText(textFrom)
-                      setHistoryOpen(false)
-                    }}
+                    className="action primary"
+                    onClick={() => setHistoryOpen(false)}
                   >
-                    Restore A
+                    Done
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="action primary"
-                  onClick={() => setHistoryOpen(false)}
-                >
-                  Done
-                </button>
+                </div>
+              </div>
+
+              <DualRangeSlider
+                max={maxOp}
+                from={clampedFrom}
+                to={clampedTo}
+                onChangeFrom={(next) => setFromIdx(Math.min(next, clampedTo))}
+                onChangeTo={(next) => setToIdx(Math.max(next, clampedFrom))}
+              />
+
+              <div className="history-endpoints">
+                <span className="endpoint-group">
+                  <button
+                    type="button"
+                    className="step-btn"
+                    title="Previous line or edit"
+                    aria-label="Step A back one line or edit"
+                    disabled={clampedFrom <= 0}
+                    onClick={() => setFromIdx(timeline.prevStop(clampedFrom))}
+                  >
+                    ‹
+                  </button>
+                  <span>
+                    <strong>A:</strong> {clampedFrom === 0 ? "Start" : `op ${clampedFrom}`}
+                  </span>
+                  <button
+                    type="button"
+                    className="step-btn"
+                    title="Next line or edit"
+                    aria-label="Step A forward one line or edit"
+                    disabled={clampedFrom >= clampedTo}
+                    onClick={() => setFromIdx(Math.min(clampedTo, timeline.nextStop(clampedFrom)))}
+                  >
+                    ›
+                  </button>
+                </span>
+                <span className="endpoint-group">
+                  <button
+                    type="button"
+                    className="step-btn"
+                    title="Previous line or edit"
+                    aria-label="Step B back one line or edit"
+                    disabled={clampedTo <= clampedFrom}
+                    onClick={() => setToIdx(Math.max(clampedFrom, timeline.prevStop(clampedTo)))}
+                  >
+                    ‹
+                  </button>
+                  <span>
+                    <strong>B:</strong> {clampedTo === maxOp ? "Current" : `op ${clampedTo}`}
+                  </span>
+                  <button
+                    type="button"
+                    className="step-btn"
+                    title="Next line or edit"
+                    aria-label="Step B forward one line or edit"
+                    disabled={clampedTo >= maxOp}
+                    onClick={() => setToIdx(timeline.nextStop(clampedTo))}
+                  >
+                    ›
+                  </button>
+                </span>
               </div>
             </div>
-
-            <DualRangeSlider
-              max={maxOp}
-              from={clampedFrom}
-              to={clampedTo}
-              onChangeFrom={(next) => setFromIdx(Math.min(next, clampedTo))}
-              onChangeTo={(next) => setToIdx(Math.max(next, clampedFrom))}
-            />
-
-            <div className="history-endpoints">
-              <span className="endpoint-group">
-                <button
-                  type="button"
-                  className="step-btn"
-                  title="Previous word boundary"
-                  aria-label="Step A back one word"
-                  disabled={clampedFrom <= 0}
-                  onClick={() => setFromIdx(timeline.prevWordStop(clampedFrom))}
-                >
-                  ‹
-                </button>
-                <span>
-                  <strong>A:</strong> {clampedFrom === 0 ? "Start" : `op ${clampedFrom}`}
-                </span>
-                <button
-                  type="button"
-                  className="step-btn"
-                  title="Next word boundary"
-                  aria-label="Step A forward one word"
-                  disabled={clampedFrom >= clampedTo}
-                  onClick={() => setFromIdx(Math.min(clampedTo, timeline.nextWordStop(clampedFrom)))}
-                >
-                  ›
-                </button>
-              </span>
-              <span className="endpoint-group">
-                <button
-                  type="button"
-                  className="step-btn"
-                  title="Previous word boundary"
-                  aria-label="Step B back one word"
-                  disabled={clampedTo <= clampedFrom}
-                  onClick={() => setToIdx(Math.max(clampedFrom, timeline.prevWordStop(clampedTo)))}
-                >
-                  ‹
-                </button>
-                <span>
-                  <strong>B:</strong> {clampedTo === maxOp ? "Current" : `op ${clampedTo}`}
-                </span>
-                <button
-                  type="button"
-                  className="step-btn"
-                  title="Next word boundary"
-                  aria-label="Step B forward one word"
-                  disabled={clampedTo >= maxOp}
-                  onClick={() => setToIdx(timeline.nextWordStop(clampedTo))}
-                >
-                  ›
-                </button>
-              </span>
-            </div>
-          </div>
+          </>
         )}
 
-        <footer className="stats">
-          <div className="counts">
-            {editingTarget ? (
-              <label className="stat">
-                <strong>{words}</strong> /
-                <input
-                  className="target-input"
-                  type="number"
-                  min={1}
-                  autoFocus
-                  aria-label="Word limit"
-                  placeholder="limit"
-                  value={targetDraft}
-                  onChange={(e) => setTargetDraft(e.target.value)}
-                  onBlur={commitWordTarget}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") commitWordTarget()
-                    if (e.key === "Escape") setEditingTarget(false)
-                  }}
-                />
-                words
-              </label>
-            ) : (
-              <button
-                type="button"
-                className={overTarget ? "stat stat-over" : "stat"}
-                title="Set or clear a word limit"
-                onClick={() => {
-                  setTargetDraft(wordTarget ? String(wordTarget) : "")
-                  setEditingTarget(true)
-                }}
-              >
-                <strong>{words}{wordTarget !== null ? ` / ${wordTarget}` : ""}</strong>
-                {(wordTarget ?? words) === 1 ? "word" : "words"}
-                <Icon name="chevron" />
-              </button>
-            )}
-            <span className="divider" aria-hidden="true" />
-            <span className="stat">
-              <strong>{chars}</strong> {chars === 1 ? "character" : "characters"}
+        <footer className="status-bar">
+          {historyOpen ? (
+            <span className="changes">
+              <span className="added" title="Lines added">+{added}</span>
+              <span className="removed" title="Lines removed">−{removed}</span>
             </span>
-          </div>
-
+          ) : (
+            <span className="position" aria-label="Cursor position">Ln {line}, Col {column}</span>
+          )}
           <div className="room-status">
             <span className="peer-status" title={`Room #${roomId} (${displayStatus})`}>
               <span className={`dot ${displayStatus}`} />
