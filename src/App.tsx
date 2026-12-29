@@ -12,6 +12,25 @@ import { RoomClient } from "./sync"
 
 type Theme = "light" | "dark"
 
+const icons = {
+  moon: "M20.5 14A9 9 0 0 1 10 3.5 8.8 8.8 0 1 0 20.5 14Z",
+  sun: "M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
+  plus: "M12 4v16M4 12h16",
+  link: "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7",
+  check: "m4 12 5 5L20 6",
+  history: "M3 5v5h5M3.5 10a9 9 0 1 1 2 8M12 7v5l3.5 2",
+  chevron: "m6 9 6 6 6-6",
+}
+
+function Icon({ name }: { name: keyof typeof icons }) {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={icons[name]} />
+    </svg>
+  )
+}
+
 function resolveRoomIdFromLocation(): string | null {
   const hash = window.location.hash.replace(/^#/, "").trim()
   if (hash) return sanitizeRoomId(hash)
@@ -420,14 +439,39 @@ export default function App() {
   const displayStatus = client?.displayStatus ?? "connecting"
 
   return (
-    <div className="app-container">
+    <>
+      <header className="app-header">
+        <h1><img src="/tally.svg" alt="" width="30" height="30" />cocount</h1>
+        <button
+          type="button"
+          className="action theme-toggle"
+          title={theme === "light" ? "Switch to dark mode" : "Switch to light mode"}
+          onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+        >
+          <Icon name={theme === "light" ? "moon" : "sun"} />
+        </button>
+        <button
+          type="button"
+          className="action new-room"
+          title="Start a fresh room"
+          aria-label="New room"
+          onClick={handleNewRoom}
+        >
+          <Icon name="plus" />
+          <span>New room</span>
+        </button>
+        <button type="button" className="action primary copy-link" onClick={handleCopyLink}>
+          <Icon name={copied ? "check" : "link"} />
+          {copied ? "Copied" : "Copy link"}
+        </button>
+      </header>
       {(noticeMessage || recoveryText.length > 0) && (
         <div className="notice-banner" role="alert">
           <span>{noticeMessage ?? "Unsaved rejected text preserved for recovery."}</span>
           {recoveryText.length > 0 && (
             <button
               type="button"
-              className="pill-action"
+              className="action"
               onClick={() => navigator.clipboard?.writeText(recoveryText)}
             >
               Copy unsaved text
@@ -435,18 +479,18 @@ export default function App() {
           )}
           <button
             type="button"
-            className="pill-action"
+            className="action"
             onClick={() => client?.clearNotice()}
           >
             Dismiss
           </button>
         </div>
       )}
-      <div className="editor-shell">
+      <main className="editor-shell">
         {historyOpen ? (
           <div className="diff-view" aria-label="Word-by-word diff between selected revisions">
             {diffParts.length === 0 ? (
-              <span className="diff-empty">(empty)</span>
+              <span className="diff-empty">Both revisions are empty.</span>
             ) : (
               diffParts.map((part, i) =>
                 part.kind === "add" ? (
@@ -471,6 +515,7 @@ export default function App() {
             rows={8}
             value={displayText}
             aria-label="Collaborative text area"
+            placeholder="Type or paste your text…"
             onKeyDown={(e) => {
               lastSelectionRef.current = {
                 start: e.currentTarget.selectionStart,
@@ -550,187 +595,172 @@ export default function App() {
             }}
           />
         )}
-      </div>
-
-      {historyOpen && timeline && wordDelta && charDelta && (
-        <div className="history-bar">
-          <div className="history-meta">
-            <div className="history-deltas">
-              <span>
-                <strong>Words:</strong> {wordsFrom} → {wordsTo}{" "}
-                <span className={wordDelta.cls}>({wordDelta.text})</span>
-              </span>
-              <span>
-                <strong>Characters:</strong> {charsFrom} → {charsTo}{" "}
-                <span className={charDelta.cls}>({charDelta.text})</span>
-              </span>
-            </div>
-            <div className="history-actions">
-              {textFrom !== text && (
+        {historyOpen && timeline && wordDelta && charDelta && (
+          <div className="history-bar">
+            <div className="history-meta">
+              <div className="history-deltas">
+                <span>
+                  <strong>Words:</strong> {wordsFrom} → {wordsTo}{" "}
+                  <span className={wordDelta.cls}>({wordDelta.text})</span>
+                </span>
+                <span>
+                  <strong>Characters:</strong> {charsFrom} → {charsTo}{" "}
+                  <span className={charDelta.cls}>({charDelta.text})</span>
+                </span>
+              </div>
+              <div className="history-actions">
+                {textFrom !== text && (
+                  <button
+                    type="button"
+                    className="action"
+                    onClick={() => {
+                      client?.applyText(textFrom)
+                      setHistoryOpen(false)
+                    }}
+                  >
+                    Restore A
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="pill-action"
-                  onClick={() => {
-                    client?.applyText(textFrom)
-                    setHistoryOpen(false)
-                  }}
+                  className="action primary"
+                  onClick={() => setHistoryOpen(false)}
                 >
-                  Restore A
+                  Done
                 </button>
-              )}
-              <button
-                type="button"
-                className="pill-action active"
-                onClick={() => setHistoryOpen(false)}
-              >
-                Done
-              </button>
+              </div>
+            </div>
+
+            <DualRangeSlider
+              max={maxOp}
+              from={clampedFrom}
+              to={clampedTo}
+              onChangeFrom={(next) => setFromIdx(Math.min(next, clampedTo))}
+              onChangeTo={(next) => setToIdx(Math.max(next, clampedFrom))}
+            />
+
+            <div className="history-endpoints">
+              <span className="endpoint-group">
+                <button
+                  type="button"
+                  className="step-btn"
+                  title="Previous word boundary"
+                  aria-label="Step A back one word"
+                  disabled={clampedFrom <= 0}
+                  onClick={() => setFromIdx(timeline.prevWordStop(clampedFrom))}
+                >
+                  ‹
+                </button>
+                <span>
+                  <strong>A:</strong> {clampedFrom === 0 ? "Start" : `op ${clampedFrom}`}
+                </span>
+                <button
+                  type="button"
+                  className="step-btn"
+                  title="Next word boundary"
+                  aria-label="Step A forward one word"
+                  disabled={clampedFrom >= clampedTo}
+                  onClick={() => setFromIdx(Math.min(clampedTo, timeline.nextWordStop(clampedFrom)))}
+                >
+                  ›
+                </button>
+              </span>
+              <span className="endpoint-group">
+                <button
+                  type="button"
+                  className="step-btn"
+                  title="Previous word boundary"
+                  aria-label="Step B back one word"
+                  disabled={clampedTo <= clampedFrom}
+                  onClick={() => setToIdx(Math.max(clampedFrom, timeline.prevWordStop(clampedTo)))}
+                >
+                  ‹
+                </button>
+                <span>
+                  <strong>B:</strong> {clampedTo === maxOp ? "Current" : `op ${clampedTo}`}
+                </span>
+                <button
+                  type="button"
+                  className="step-btn"
+                  title="Next word boundary"
+                  aria-label="Step B forward one word"
+                  disabled={clampedTo >= maxOp}
+                  onClick={() => setToIdx(timeline.nextWordStop(clampedTo))}
+                >
+                  ›
+                </button>
+              </span>
             </div>
           </div>
-
-          <DualRangeSlider
-            max={maxOp}
-            from={clampedFrom}
-            to={clampedTo}
-            onChangeFrom={(next) => setFromIdx(Math.min(next, clampedTo))}
-            onChangeTo={(next) => setToIdx(Math.max(next, clampedFrom))}
-          />
-
-          <div className="history-endpoints">
-            <span className="endpoint-group">
-              <button
-                type="button"
-                className="step-btn"
-                title="Previous word boundary"
-                aria-label="Step A back one word"
-                disabled={clampedFrom <= 0}
-                onClick={() => setFromIdx(timeline.prevWordStop(clampedFrom))}
-              >
-                ‹
-              </button>
-              <span>
-                <strong>A:</strong> {clampedFrom === 0 ? "Start" : `op ${clampedFrom}`}
-              </span>
-              <button
-                type="button"
-                className="step-btn"
-                title="Next word boundary"
-                aria-label="Step A forward one word"
-                disabled={clampedFrom >= clampedTo}
-                onClick={() => setFromIdx(Math.min(clampedTo, timeline.nextWordStop(clampedFrom)))}
-              >
-                ›
-              </button>
-            </span>
-            <span className="endpoint-group">
-              <button
-                type="button"
-                className="step-btn"
-                title="Previous word boundary"
-                aria-label="Step B back one word"
-                disabled={clampedTo <= clampedFrom}
-                onClick={() => setToIdx(Math.max(clampedFrom, timeline.prevWordStop(clampedTo)))}
-              >
-                ‹
-              </button>
-              <span>
-                <strong>B:</strong> {clampedTo === maxOp ? "Current" : `op ${clampedTo}`}
-              </span>
-              <button
-                type="button"
-                className="step-btn"
-                title="Next word boundary"
-                aria-label="Step B forward one word"
-                disabled={clampedTo >= maxOp}
-                onClick={() => setToIdx(timeline.nextWordStop(clampedTo))}
-              >
-                ›
-              </button>
-            </span>
-          </div>
-        </div>
-      )}
-
-      <div className="stats">
-        {editingTarget ? (
-          <span>
-            <strong>Words:</strong> {words} /{" "}
-            <input
-              className="target-input"
-              type="number"
-              min={1}
-              autoFocus
-              placeholder="limit"
-              value={targetDraft}
-              onChange={(e) => setTargetDraft(e.target.value)}
-              onBlur={commitWordTarget}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") commitWordTarget()
-                if (e.key === "Escape") setEditingTarget(false)
-              }}
-            />
-          </span>
-        ) : (
-          <button
-            type="button"
-            className={overTarget ? "stat-btn stat-over" : "stat-btn"}
-            title="Click to set or clear an optional word limit"
-            onClick={() => {
-              setTargetDraft(wordTarget ? String(wordTarget) : "")
-              setEditingTarget(true)
-            }}
-          >
-            <strong>Words:</strong> {words}
-            {wordTarget !== null ? ` / ${wordTarget}` : ""}
-          </button>
         )}
 
-        <span>
-          <strong>Characters:</strong> {chars}
-        </span>
+        <footer className="stats">
+          <div className="counts">
+            {editingTarget ? (
+              <label className="stat">
+                <strong>{words}</strong> /
+                <input
+                  className="target-input"
+                  type="number"
+                  min={1}
+                  autoFocus
+                  aria-label="Word limit"
+                  placeholder="limit"
+                  value={targetDraft}
+                  onChange={(e) => setTargetDraft(e.target.value)}
+                  onBlur={commitWordTarget}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") commitWordTarget()
+                    if (e.key === "Escape") setEditingTarget(false)
+                  }}
+                />
+                words
+              </label>
+            ) : (
+              <button
+                type="button"
+                className={overTarget ? "stat stat-over" : "stat"}
+                title="Set or clear a word limit"
+                onClick={() => {
+                  setTargetDraft(wordTarget ? String(wordTarget) : "")
+                  setEditingTarget(true)
+                }}
+              >
+                <strong>{words}{wordTarget !== null ? ` / ${wordTarget}` : ""}</strong>
+                {(wordTarget ?? words) === 1 ? "word" : "words"}
+                <Icon name="chevron" />
+              </button>
+            )}
+            <span className="divider" aria-hidden="true" />
+            <span className="stat">
+              <strong>{chars}</strong> {chars === 1 ? "character" : "characters"}
+            </span>
+          </div>
 
-        <span className="pill-divider" aria-hidden="true" />
-
-        <span className="peer-status" title={`Room #${roomId} (${displayStatus})`}>
-          <span className={`dot ${displayStatus}`} />
-          {displayStatus === "offline"
-            ? "offline"
-            : displayStatus === "syncing"
-              ? "syncing"
-              : `${client?.peers ?? 1} ${(client?.peers ?? 1) === 1 ? "peer" : "peers"}`}
-        </span>
-
-        <button type="button" className="pill-action" onClick={handleCopyLink}>
-          {copied ? "Copied" : "Copy link"}
-        </button>
-
-        <button
-          type="button"
-          className={historyOpen ? "pill-action active" : "pill-action"}
-          disabled={opCount === 0}
-          onClick={() => (historyOpen ? setHistoryOpen(false) : openHistory())}
-        >
-          Diff
-        </button>
-
-        <button
-          type="button"
-          className="pill-action"
-          title="Start a fresh room"
-          onClick={handleNewRoom}
-        >
-          New
-        </button>
-
-        <button
-          type="button"
-          className="pill-action"
-          title="Toggle light/dark theme"
-          onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
-        >
-          {theme === "light" ? "Dark" : "Light"}
-        </button>
-      </div>
-    </div>
+          <div className="room-status">
+            <span className="peer-status" title={`Room #${roomId} (${displayStatus})`}>
+              <span className={`dot ${displayStatus}`} />
+              {displayStatus === "offline"
+                ? "offline"
+                : displayStatus === "syncing"
+                  ? "syncing"
+                  : `${client?.peers ?? 1} ${(client?.peers ?? 1) === 1 ? "peer" : "peers"}`}
+            </span>
+            <span className="divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="action diff-toggle"
+              aria-pressed={historyOpen}
+              title="Compare revisions"
+              disabled={opCount === 0}
+              onClick={() => (historyOpen ? setHistoryOpen(false) : openHistory())}
+            >
+              <Icon name="history" />
+              Diff
+            </button>
+          </div>
+        </footer>
+      </main>
+    </>
   )
 }
