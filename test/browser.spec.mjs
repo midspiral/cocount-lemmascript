@@ -14,6 +14,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { extname, join, resolve } from "node:path"
 import { chromium } from "playwright-core"
+import { testMonaco } from "./monaco.mjs"
 import { WebSocketServer } from "ws"
 import { encodePackedLog, FugueDoc, packLog, SyncRoom } from "fugue-lemmascript"
 import { COCODE_ROOM_OPTIONS, sanitizeRoomId } from "../shared/protocol.ts"
@@ -28,6 +29,7 @@ const MIME = {
   ".js": "application/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml",
+  ".ttf": "font/ttf",
   ".json": "application/json",
 }
 
@@ -231,6 +233,8 @@ await new Promise((res) => server.httpServer.listen(0, "127.0.0.1", res))
 const port = server.httpServer.address().port
 const baseUrl = `http://127.0.0.1:${port}`
 
+const basicUrl = baseUrl + "/?editor=basic"
+
 const executablePath = findChromeExecutable()
 const browser = await chromium.launch({
   headless: true,
@@ -238,6 +242,7 @@ const browser = await chromium.launch({
 })
 
 try {
+  await testMonaco(browser, baseUrl)
   // ── Test 1: Two real browsers typing concurrently at both ends (protects flushSync!) ──
   {
     const roomId = "browser-two-typists"
@@ -246,8 +251,8 @@ try {
     const pageA = await ctxA.newPage()
     const pageB = await ctxB.newPage()
 
-    await pageA.goto(`${baseUrl}/#${roomId}`)
-    await pageB.goto(`${baseUrl}/#${roomId}`)
+    await pageA.goto(`${basicUrl}#${roomId}`)
+    await pageB.goto(`${basicUrl}#${roomId}`)
 
     const taA = pageA.locator("textarea")
     const taB = pageB.locator("textarea")
@@ -317,8 +322,8 @@ try {
     const pageA = await ctxA.newPage()
     const pageB = await ctxB.newPage()
 
-    await pageA.goto(`${baseUrl}/#${roomId}`)
-    await pageB.goto(`${baseUrl}/#${roomId}`)
+    await pageA.goto(`${basicUrl}#${roomId}`)
+    await pageB.goto(`${basicUrl}#${roomId}`)
     await pageA.waitForFunction(() => document.body.innerText.includes("2 peers"))
 
     const taA = pageA.locator("textarea")
@@ -377,8 +382,8 @@ try {
     const pageA = await ctxA.newPage()
     const pageB = await ctxB.newPage()
 
-    await pageA.goto(`${baseUrl}/#${roomId}`)
-    await pageB.goto(`${baseUrl}/#${roomId}`)
+    await pageA.goto(`${basicUrl}#${roomId}`)
+    await pageB.goto(`${basicUrl}#${roomId}`)
     await pageA.waitForFunction(() => document.body.innerText.includes("2 peers"))
 
     // Make the next server write fail (triggers 1011 close on Peer A!)
@@ -418,7 +423,7 @@ try {
       }
     })
     const page = await ctx.newPage()
-    await page.goto(`${baseUrl}/#${roomId}`)
+    await page.goto(`${basicUrl}#${roomId}`)
 
     const ta = page.locator("textarea")
     await ta.focus()
@@ -445,7 +450,7 @@ try {
     const roomId = "browser-undo-reload"
     const ctx = await browser.newContext()
     const page = await ctx.newPage()
-    await page.goto(`${baseUrl}/#${roomId}`)
+    await page.goto(`${basicUrl}#${roomId}`)
 
     const ta = page.locator("textarea")
     await ta.focus()
@@ -489,8 +494,8 @@ try {
     const pageA = await ctxA.newPage()
     const pageB = await ctxB.newPage()
 
-    await pageA.goto(`${baseUrl}/#${roomId}`)
-    await pageB.goto(`${baseUrl}/#${roomId}`)
+    await pageA.goto(`${basicUrl}#${roomId}`)
+    await pageB.goto(`${basicUrl}#${roomId}`)
     await pageA.waitForFunction(() => document.body.innerText.includes("2 peers"))
 
     const taA = pageA.locator("textarea")
@@ -538,8 +543,8 @@ try {
     const ctxD = await browser.newContext()
     const pageC = await ctxC.newPage()
     const pageD = await ctxD.newPage()
-    await pageC.goto(`${baseUrl}/#${roomIdDel}`)
-    await pageD.goto(`${baseUrl}/#${roomIdDel}`)
+    await pageC.goto(`${basicUrl}#${roomIdDel}`)
+    await pageD.goto(`${basicUrl}#${roomIdDel}`)
     await pageC.waitForFunction(() => document.body.innerText.includes("2 peers"))
     const taC = pageC.locator("textarea")
     const taD = pageD.locator("textarea")
@@ -578,13 +583,13 @@ try {
 
     const sharedCtx = await browser.newContext()
     const tabA = await sharedCtx.newPage()
-    await tabA.goto(`${baseUrl}/#${roomId}`)
+    await tabA.goto(`${basicUrl}#${roomId}`)
     // Wait briefly so Tab A's hello is held by server
     await new Promise((r) => setTimeout(r, 150))
 
     // Tab B in SAME browser context connects online immediately
     const tabB = await sharedCtx.newPage()
-    await tabB.goto(`${baseUrl}/#${roomId}`)
+    await tabB.goto(`${basicUrl}#${roomId}`)
     await tabB.waitForFunction(() => document.querySelector(".dot.online") !== null, undefined, {
       timeout: 5_000,
     })
@@ -616,7 +621,7 @@ try {
 
     const readerCtx = await browser.newContext()
     const readerPage = await readerCtx.newPage()
-    await readerPage.goto(`${baseUrl}/#${roomId}`)
+    await readerPage.goto(`${basicUrl}#${roomId}`)
     await readerPage.waitForFunction(() => document.querySelector("textarea")?.value === "AB", undefined, {
       timeout: 5_000,
     })
@@ -649,7 +654,7 @@ try {
 
     const ctx = await browser.newContext()
     const page = await ctx.newPage()
-    await page.goto(`${baseUrl}/#${roomId}`)
+    await page.goto(`${basicUrl}#${roomId}`)
     await page.waitForFunction(() => document.querySelector(".dot.online") !== null, undefined, {
       timeout: 15_000,
     })
@@ -731,9 +736,9 @@ try {
       })
     })
 
-    await pageC.goto(`${baseUrl}/#${roomId}`)
-    await tabA.goto(`${baseUrl}/#${roomId}`)
-    await tabB.goto(`${baseUrl}/#${roomId}`)
+    await pageC.goto(`${basicUrl}#${roomId}`)
+    await tabA.goto(`${basicUrl}#${roomId}`)
+    await tabB.goto(`${basicUrl}#${roomId}`)
     await pageC.waitForFunction(() => document.body.innerText.includes("3 peers"))
     await tabA.waitForFunction(() => document.querySelector(".dot.online") !== null)
     await tabB.waitForFunction(() => document.querySelector(".dot.online") !== null)
@@ -802,8 +807,8 @@ try {
     const pageA = await ctxA.newPage()
     const pageB = await ctxB.newPage()
 
-    await pageA.goto(`${baseUrl}/#${roomId}`)
-    await pageB.goto(`${baseUrl}/#${roomId}`)
+    await pageA.goto(`${basicUrl}#${roomId}`)
+    await pageB.goto(`${basicUrl}#${roomId}`)
     await pageA.waitForFunction(() => document.body.innerText.includes("2 peers"))
 
     const taA = pageA.locator("textarea")
@@ -891,9 +896,9 @@ try {
       })
     })
 
-    await pageC.goto(`${baseUrl}/#${roomId}`)
-    await tabA.goto(`${baseUrl}/#${roomId}`)
-    await tabB.goto(`${baseUrl}/#${roomId}`)
+    await pageC.goto(`${basicUrl}#${roomId}`)
+    await tabA.goto(`${basicUrl}#${roomId}`)
+    await tabB.goto(`${basicUrl}#${roomId}`)
     await pageC.waitForFunction(() => document.body.innerText.includes("3 peers"))
     await tabA.waitForFunction(() => document.querySelector(".dot.online") !== null)
     await tabB.waitForFunction(() => document.querySelector(".dot.online") !== null)
@@ -980,9 +985,9 @@ try {
       })
     })
 
-    await pageC.goto(`${baseUrl}/#${roomId}`)
-    await tabA.goto(`${baseUrl}/#${roomId}`)
-    await tabB.goto(`${baseUrl}/#${roomId}`)
+    await pageC.goto(`${basicUrl}#${roomId}`)
+    await tabA.goto(`${basicUrl}#${roomId}`)
+    await tabB.goto(`${basicUrl}#${roomId}`)
     await pageC.waitForFunction(() => document.body.innerText.includes("3 peers"))
     await tabA.waitForFunction(() => document.querySelector(".dot.online") !== null)
     await tabB.waitForFunction(() => document.querySelector(".dot.online") !== null)
@@ -1037,8 +1042,8 @@ try {
     const pageA = await ctxA.newPage()
     const pageB = await ctxB.newPage()
 
-    await pageA.goto(`${baseUrl}/#${roomId}`)
-    await pageB.goto(`${baseUrl}/#${roomId}`)
+    await pageA.goto(`${basicUrl}#${roomId}`)
+    await pageB.goto(`${basicUrl}#${roomId}`)
     await pageA.waitForFunction(() => document.body.innerText.includes("2 peers"))
 
     const taA = pageA.locator("textarea")
@@ -1086,8 +1091,8 @@ try {
     const pageA = await ctxA.newPage()
     const pageB = await ctxB.newPage()
 
-    await pageA.goto(`${baseUrl}/#${roomId}`)
-    await pageB.goto(`${baseUrl}/#${roomId}`)
+    await pageA.goto(`${basicUrl}#${roomId}`)
+    await pageB.goto(`${basicUrl}#${roomId}`)
     await pageA.waitForFunction(() => document.body.innerText.includes("2 peers"))
 
     const taA = pageA.locator("textarea")
@@ -1152,7 +1157,7 @@ try {
       upstream.onMessage((msg) => ws.send(msg))
     })
 
-    await page.goto(`${baseUrl}/#${roomId}`)
+    await page.goto(`${basicUrl}#${roomId}`)
     await page.waitForFunction(() => document.querySelector(".dot.online") !== null)
 
     const ta = page.locator("textarea")
@@ -1184,7 +1189,7 @@ try {
     const ctx = await browser.newContext()
     const page = await ctx.newPage()
 
-    await page.goto(`${baseUrl}/myroom-back-test`)
+    await page.goto(`${baseUrl}/myroom-back-test?editor=basic`)
     await page.waitForFunction(() => document.querySelector(".dot.online") !== null)
     const ta = page.locator("textarea")
     await ta.focus()
@@ -1206,7 +1211,7 @@ try {
       undefined,
       { timeout: 5_000 },
     )
-    assert.ok(page.url().endsWith("/myroom-back-test"))
+    assert.ok(new URL(page.url()).pathname === "/myroom-back-test")
 
     await ctx.close()
     console.log("ok   browser test 16: browser Back from New (#fresh) to /myroom-back-test switched editor back to ROOM_ONE")
@@ -1225,7 +1230,7 @@ try {
 
     const ctx = await browser.newContext()
     const page = await ctx.newPage()
-    await page.goto(`${baseUrl}/#${roomId}`)
+    await page.goto(`${basicUrl}#${roomId}`)
     await page.waitForFunction(
       () => document.querySelector("textarea")?.value === "survived-200k",
       undefined,
@@ -1266,7 +1271,7 @@ try {
   {
     const ctx = await browser.newContext()
     const page = await ctx.newPage()
-    await page.goto(baseUrl + "/#browser-code-editing")
+    await page.goto(basicUrl + "#browser-code-editing")
     await page.locator(".dot.online").waitFor()
     const ta = page.getByRole("textbox", { name: "Collaborative code editor" })
     await ta.waitFor()
@@ -1323,7 +1328,7 @@ try {
     const id = "browser-code-indent"
     const a = await browser.newPage()
     const b = await browser.newPage()
-    await Promise.all([a.goto(baseUrl + "/#" + id), b.goto(baseUrl + "/#" + id)])
+    await Promise.all([a.goto(basicUrl + "#" + id), b.goto(basicUrl + "#" + id)])
     await a.waitForFunction(() => document.body.innerText.includes("2 peers"))
     const ta = a.locator("textarea")
     const tb = b.locator("textarea")
@@ -1362,7 +1367,7 @@ try {
   // ── History compares lines and restoration is a normal undoable edit ──
   {
     const page = await browser.newPage()
-    await page.goto(baseUrl + "/#browser-code-diff")
+    await page.goto(basicUrl + "#browser-code-diff")
     await page.locator(".dot.online").waitFor()
     const ta = page.locator("textarea")
     await ta.fill("function double(x) {\n  return x * 2\n}\n")

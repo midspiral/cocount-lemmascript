@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "fugue-lemmascript": "github:midspiral/fugue-lemmascript#v0.3.0",
+    "monaco-editor": "0.58.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },

@@ -1,9 +1,10 @@
 :root {
+  /* Monaco reads the editor theme from these variables and requires six-digit hex colors. */
   color-scheme: light;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --bg: #f6f8fc;
   --grid: #e5eaf3;
-  --surface: #fff;
+  --surface: #ffffff;
   --text: #172137;
   --muted: #5e6b81;
   --placeholder: #69758b;
@@ -66,7 +67,7 @@ body {
   gap: 20px;
 }
 
-button {
+:where(.app-header, .notice-banner, .history-bar, .status-bar) button {
   color: inherit;
   font: inherit;
   display: inline-flex;
@@ -80,12 +81,13 @@ button {
   transition: background-color 0.15s, color 0.15s;
 }
 
-button:disabled {
+:where(.app-header, .notice-banner, .history-bar, .status-bar) button:disabled {
   cursor: not-allowed;
   opacity: 0.5;
 }
 
-button:focus-visible {
+:where(.app-header, .notice-banner, .history-bar, .status-bar) button:focus-visible,
+.language-picker:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -178,8 +180,20 @@ button:focus-visible {
 }
 
 .editor-frame:not([hidden]) {
+  position: relative;
   display: flex;
   overflow: hidden;
+}
+
+.monaco-host {
+  position: absolute;
+  inset: 0;
+}
+
+.editor-loading {
+  padding: var(--pad);
+  font: 14px/25px var(--mono);
+  color: var(--muted);
 }
 
 .gutter {
@@ -224,7 +238,7 @@ button:focus-visible {
   color: var(--placeholder);
 }
 
-.editor-shell:has(.textarea:focus) {
+.editor-shell:has(.textarea:focus, .monaco-host:focus-within) {
   border-color: color-mix(in srgb, var(--accent) 70%, var(--border));
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent), var(--shadow);
 }
@@ -287,6 +301,7 @@ button:focus-visible {
 }
 
 .status-bar,
+.editor-status,
 .changes,
 .room-status,
 .peer-status {
@@ -308,6 +323,27 @@ button:focus-visible {
 .changes {
   font: 13px/1.5 var(--mono);
   white-space: nowrap;
+}
+
+.editor-status {
+  gap: 14px;
+}
+
+.language-picker {
+  field-sizing: content;
+  max-width: 145px;
+  padding: 5px 6px;
+  font: inherit;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.language-picker:hover {
+  color: var(--accent);
+  background: var(--hover);
 }
 
 .changes {
@@ -569,6 +605,14 @@ button:focus-visible {
   .room-status {
     gap: 12px;
     margin-left: auto;
+  }
+
+  .editor-status {
+    gap: 8px;
+  }
+
+  .language-picker {
+    max-width: 106px;
   }
 }
 

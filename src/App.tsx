@@ -8,6 +8,13 @@ import { LineNumbers } from "./LineNumbers"
 import { RoomClient } from "./sync"
 
 type Theme = "light" | "dark"
+type Monaco = typeof import("./monaco")
+
+function initialEditor(): "basic" | "loading" {
+  const choice = new URLSearchParams(window.location.search).get("editor")
+  if (choice === "monaco") return "loading"
+  return choice === "basic" || matchMedia("(pointer: coarse)").matches ? "basic" : "loading"
+}
 
 const icons = {
   moon: "M20.5 14A9 9 0 0 1 10 3.5 8.8 8.8 0 1 0 20.5 14Z",
@@ -198,6 +205,10 @@ export default function App() {
     return "light"
   })
   const [copied, setCopied] = useState(false)
+  const [mode, setMode] = useState<"basic" | "loading" | Monaco>(initialEditor)
+  const monacoHost = useRef<HTMLDivElement | null>(null)
+  const monacoRef = useRef<ReturnType<Monaco["mountMonaco"]> | null>(null)
+  const [language, setLanguage] = useState("plaintext")
   const [caret, setCaret] = useState(0)
   const releaseTab = useRef(false)
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -222,9 +233,15 @@ export default function App() {
   const compStartSelectionRef = useRef<{ start: number; end: number } | null>(null)
   const clientRef = useRef<RoomClient | null>(null)
 
+  useEffect(() => {
+    if (mode !== "loading") return
+    import("./monaco").then(setMode).catch(() => setMode("basic"))
+  }, [mode])
+
   // Apply Light/Dark theme attribute
   useEffect(() => {
     document.documentElement.dataset.theme = theme
+    monacoRef.current?.setTheme(theme)
     try {
       localStorage.setItem("cocode:theme", theme)
     } catch {
@@ -252,6 +269,7 @@ export default function App() {
   useEffect(() => {
     const client = new RoomClient(roomId, {
       onBeforeRemoteApply: (doc: FugueDoc) => {
+        if (monacoRef.current) return monacoRef.current.beforeRemoteApply()
         const el = textareaRef.current
         if (!el || document.activeElement !== el) {
           pendingSelectionRef.current = null
@@ -268,6 +286,7 @@ export default function App() {
         }
       },
       onAfterRemoteApply: (_doc: FugueDoc, textChanged: boolean) => {
+        if (monacoRef.current) return monacoRef.current.afterRemoteApply(textChanged)
         if (!textChanged) {
           pendingSelectionRef.current = null
         } else {
@@ -298,6 +317,35 @@ export default function App() {
       }
     }
   }, [roomId])
+
+  useEffect(() => {
+    if (typeof mode === "string" || !monacoHost.current || !clientRef.current) return
+    const binding = mode.mountMonaco(monacoHost.current, clientRef.current, setCaret, theme)
+    monacoRef.current = binding
+    let id = "plaintext"
+    try {
+      const saved = localStorage.getItem(`cocode:language:${roomId}`)
+      if (saved && mode.languageOptions.some(option => option.id === saved)) id = saved
+    } catch {
+      // A room can be edited even if local preferences are unavailable.
+    }
+    binding.setLanguage(id)
+    setLanguage(id)
+    return () => {
+      monacoRef.current = null
+      binding.dispose()
+    }
+  }, [mode, roomId])
+
+  function changeLanguage(id: string) {
+    monacoRef.current?.setLanguage(id)
+    setLanguage(id)
+    try {
+      localStorage.setItem(`cocode:language:${roomId}`, id)
+    } catch {
+      // Keep the current choice in memory.
+    }
+  }
 
   const client = clientRef.current
   const text = client ? client.doc.toString() : ""
@@ -348,7 +396,7 @@ export default function App() {
     return () => {
       el.removeEventListener("beforeinput", onNativeBeforeInput)
     }
-  }, [historyOpen, roomId])
+  }, [historyOpen, roomId, mode])
 
   // Build fast random-access OpTimeline lazily only when Diff mode is open
   const timeline = useMemo(() => {
@@ -508,82 +556,89 @@ export default function App() {
         </div>
       )}
       <main className="editor-shell">
-        <div className="editor-frame" key={roomId} hidden={historyOpen}>
-          <LineNumbers editor={textareaRef} count={starts.length} active={line} />
-          <span id="editor-help" hidden>
-            Tab indents. Shift and Tab outdent. Press Escape then Tab to leave the editor.
-          </span>
-          <textarea
-            ref={textareaRef}
-            className="textarea"
-            value={displayText}
-            aria-label="Collaborative code editor"
-            aria-describedby="editor-help"
-            placeholder="Type or paste code…"
-            wrap="off"
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            autoComplete="off"
-            onKeyDown={handleKeyDown}
-            onSelect={(e) => recordSelection(e.currentTarget)}
-            onFocus={(e) => recordSelection(e.currentTarget)}
-            onBlur={() => { releaseTab.current = false }}
-            onCompositionStart={(e) => {
-              isComposingRef.current = true
-              compStartSelectionRef.current = {
-                start: e.currentTarget.selectionStart,
-                end: e.currentTarget.selectionEnd,
-              }
-              pendingInputHintRef.current = null
-              setComposingText(e.currentTarget.value)
-              clientRef.current?.setComposing(true)
-            }}
-            onCompositionEnd={(e) => {
-              isComposingRef.current = false
-              const el = e.currentTarget
-              const finalValue = el.value
-              const compSel = compStartSelectionRef.current
-              compStartSelectionRef.current = null
-              setComposingText(null)
-              clientRef.current?.applyTextEdit(
-                finalValue,
-                compSel
-                  ? {
-                      prevSelectionStart: compSel.start,
-                      prevSelectionEnd: compSel.end,
-                      inputType: "insertFromComposition",
-                      nextSelectionStart: el.selectionStart,
-                      nextSelectionEnd: el.selectionEnd,
-                    }
-                  : undefined,
-              )
-              recordSelection(el)
-              clientRef.current?.setComposing(false)
-            }}
-            onChange={(e) => {
-              pendingSelectionRef.current = null
-              if (isComposingRef.current) {
-                recordSelection(e.currentTarget)
-                setComposingText(e.target.value)
-                return
-              }
-              const el = e.target
-              const captured = pendingInputHintRef.current
-              pendingInputHintRef.current = null
-              const prevSel = captured ?? {
-                prevSelectionStart: lastSelectionRef.current.start,
-                prevSelectionEnd: lastSelectionRef.current.end,
-              }
-              clientRef.current?.applyTextEdit(el.value, {
-                ...prevSel,
-                nextSelectionStart: el.selectionStart,
-                nextSelectionEnd: el.selectionEnd,
-              })
-              recordSelection(el)
-            }}
-          />
-        </div>
+        {mode !== "basic" ? (
+          <div className="editor-frame" key={roomId} hidden={historyOpen}>
+            <div className="monaco-host" ref={monacoHost} />
+            {mode === "loading" && <span className="editor-loading" role="status">Loading editor…</span>}
+          </div>
+        ) : (
+          <div className="editor-frame" key={roomId} hidden={historyOpen}>
+            <LineNumbers editor={textareaRef} count={starts.length} active={line} />
+            <span id="editor-help" hidden>
+              Tab indents. Shift and Tab outdent. Press Escape then Tab to leave the editor.
+            </span>
+            <textarea
+              ref={textareaRef}
+              className="textarea"
+              value={displayText}
+              aria-label="Collaborative code editor"
+              aria-describedby="editor-help"
+              placeholder="Type or paste code…"
+              wrap="off"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              autoComplete="off"
+              onKeyDown={handleKeyDown}
+              onSelect={(e) => recordSelection(e.currentTarget)}
+              onFocus={(e) => recordSelection(e.currentTarget)}
+              onBlur={() => { releaseTab.current = false }}
+              onCompositionStart={(e) => {
+                isComposingRef.current = true
+                compStartSelectionRef.current = {
+                  start: e.currentTarget.selectionStart,
+                  end: e.currentTarget.selectionEnd,
+                }
+                pendingInputHintRef.current = null
+                setComposingText(e.currentTarget.value)
+                clientRef.current?.setComposing(true)
+              }}
+              onCompositionEnd={(e) => {
+                isComposingRef.current = false
+                const el = e.currentTarget
+                const finalValue = el.value
+                const compSel = compStartSelectionRef.current
+                compStartSelectionRef.current = null
+                setComposingText(null)
+                clientRef.current?.applyTextEdit(
+                  finalValue,
+                  compSel
+                    ? {
+                        prevSelectionStart: compSel.start,
+                        prevSelectionEnd: compSel.end,
+                        inputType: "insertFromComposition",
+                        nextSelectionStart: el.selectionStart,
+                        nextSelectionEnd: el.selectionEnd,
+                      }
+                    : undefined,
+                )
+                recordSelection(el)
+                clientRef.current?.setComposing(false)
+              }}
+              onChange={(e) => {
+                pendingSelectionRef.current = null
+                if (isComposingRef.current) {
+                  recordSelection(e.currentTarget)
+                  setComposingText(e.target.value)
+                  return
+                }
+                const el = e.target
+                const captured = pendingInputHintRef.current
+                pendingInputHintRef.current = null
+                const prevSel = captured ?? {
+                  prevSelectionStart: lastSelectionRef.current.start,
+                  prevSelectionEnd: lastSelectionRef.current.end,
+                }
+                clientRef.current?.applyTextEdit(el.value, {
+                  ...prevSel,
+                  nextSelectionStart: el.selectionStart,
+                  nextSelectionEnd: el.selectionEnd,
+                })
+                recordSelection(el)
+              }}
+            />
+          </div>
+        )}
         {historyOpen && timeline && (
           <>
             <div className="diff-view" role="region" aria-label="Line-by-line diff" tabIndex={0}>
@@ -615,6 +670,7 @@ export default function App() {
                       className="action"
                       onClick={() => {
                         client?.applyText(textFrom)
+                        monacoRef.current?.refresh()
                         setHistoryOpen(false)
                       }}
                     >
@@ -702,7 +758,22 @@ export default function App() {
               <span className="removed" title="Lines removed">−{removed}</span>
             </span>
           ) : (
-            <span className="position" aria-label="Cursor position">Ln {line}, Col {column}</span>
+            <div className="editor-status">
+              <span className="position" aria-label="Cursor position">Ln {line}, Col {column}</span>
+              {typeof mode !== "string" && (
+                <select
+                  className="language-picker"
+                  aria-label="Language"
+                  title="Language for this room on this device"
+                  value={language}
+                  onChange={e => changeLanguage(e.currentTarget.value)}
+                >
+                  {mode.languageOptions.map(({ id, name }) => (
+                    <option key={id} value={id}>{name}</option>
+                  ))}
+                </select>
+              )}
+            </div>
           )}
           <div className="room-status">
             <span className="peer-status" title={`Room #${roomId} (${displayStatus})`}>
